@@ -139,9 +139,13 @@ async fn call<T: DeserializeOwned>(
     request: Value,
     continuing: bool,
 ) -> Result<T> {
+    let client =
+        context.db.get().await.map_err(|_| {
+            Failure::NotCurrent(Freshness::Unavailable("people_unavailable".into()))
+        })?;
     let answer: Value = context
         .ports
-        .call(context.client, a.scope, DIRECTORY_PORT, &request)
+        .call(&**client, a.scope, DIRECTORY_PORT, &request)
         .await
         .map_err(|e| match e {
             PortError::Unavailable(_) => {

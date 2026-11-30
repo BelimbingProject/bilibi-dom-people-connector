@@ -55,7 +55,6 @@ pub(crate) fn pages_service(
     Ok(Arc::new(PageService(Arc::new(Pages {
         operations_available,
         connector: services.get(crate::SERVICE)?,
-        db: services.get::<Db>("base/database.pool")?.as_ref().clone(),
         display: services.get("base/datetime.display")?,
         locales: services.get("base/locale.locales")?,
         settings: services.get("base/settings.store")?,
@@ -65,7 +64,6 @@ pub(crate) fn pages_service(
 struct Pages {
     operations_available: bool,
     connector: Arc<Connector>,
-    db: Db,
     display: Arc<DisplayPolicy>,
     locales: Arc<bilibi_locale::Locales>,
     settings: Arc<bilibi_settings::Settings>,
@@ -141,7 +139,12 @@ fn columns(id: &str, fields: &[(&str, &str)]) -> Result<ListColumns> {
     .map_err(|_| Error::Internal)
 }
 impl State {
-    async fn new(pages: Pages, scope: &Scope, query: &HashMap<String, String>) -> Result<Self> {
+    async fn new(
+        db: &bilibi_database::Db,
+        pages: Pages,
+        scope: &Scope,
+        query: &HashMap<String, String>,
+    ) -> Result<Self> {
         let mut state = Self {
             pages,
             companies: vec![],
@@ -161,7 +164,7 @@ impl State {
             flash: None,
             form_error: None,
         };
-        state.select(scope, query).await?;
+        state.select(db, scope, query).await?;
         Ok(state)
     }
     fn mint_key(&mut self) {
@@ -171,7 +174,12 @@ impl State {
             self.sync_keys.pop_front();
         }
     }
-    async fn select(&mut self, scope: &Scope, query: &HashMap<String, String>) -> Result<()> {
+    async fn select(
+        &mut self,
+        db: &bilibi_database::Db,
+        scope: &Scope,
+        query: &HashMap<String, String>,
+    ) -> Result<()> {
         self.list = list(query, "", COMPANY_COLUMNS)?;
         self.issues_list = list(query, "issues_", ISSUE_COLUMNS)?;
         self.company = params::positive_id(query.get("company_id").map(String::as_str));
@@ -180,10 +188,10 @@ impl State {
         self.form_error = None;
         self.sync_keys.clear();
         self.mint_key();
-        self.refresh(scope).await
+        self.refresh(db, scope).await
     }
-    async fn refresh(&mut self, scope: &Scope) -> Result<()> {
-        let client = self.pages.db.get().await.map_err(Error::from)?;
+    async fn refresh(&mut self, db: &Db, scope: &Scope) -> Result<()> {
+        let client = db.get().await.map_err(Error::from)?;
         let companies = bilibi_company::Directory
             .reachable(&**client, scope)
             .await?;
@@ -227,18 +235,26 @@ impl State {
             .await?
             .banner("people-connections-instance", "mb-3")
             .map_err(|_| Error::Internal)?;
-        drop(client);
         self.companies.clear();
         for record in companies {
-            let status = self.pages.connector.status(scope, record.id.get()).await;
+            let status = self
+                .pages
+                .connector
+                .status(db, scope, record.id.get())
+                .await;
             self.companies.push(Company { record, status });
         }
         self.summary = None;
         self.webhook = None;
         if let Some(id) = self.company {
             if self.selected().is_some_and(|c| c.status.is_ok()) {
-                self.summary = self.pages.connector.sync_summary(scope, id).await.ok();
-                self.webhook = self.pages.connector.webhook_summary(scope, id).await.ok();
+                self.summary = self.pages.connector.sync_summary(db, scope, id).await.ok();
+                self.webhook = self
+                    .pages
+                    .connector
+                    .webhook_summary(db, scope, id)
+                    .await
+                    .ok();
             }
         }
         self.clamp_pages();
@@ -265,7 +281,12 @@ impl State {
             Err(error) => (sentence(&error), StatusKind::Error),
         });
     }
-    async fn event(&mut self, scope: &Scope, payload: &serde_json::Value) -> Result<()> {
+    async fn event(
+        &mut self,
+        db: &mut Db,
+        scope: &Scope,
+        payload: &serde_json::Value,
+    ) -> Result<()> {
         let event = payload["type"].as_str().unwrap_or("");
         let values = params::string_values_checked(payload, params::FIELD_LIMIT)
             .map_err(bilibi_database::Error::refused)?;
@@ -305,7 +326,7 @@ impl State {
             "select_company" => {
                 let mut query = self.query();
                 query.extend(values);
-                return self.select(scope, &query).await;
+                return self.select(db, scope, &query).await;
             }
             "cancel_remove" => {
                 self.pending_remove = None;
@@ -323,7 +344,7 @@ impl State {
         // Presentation flags are never authority: every write-shaped event,
         // including opening the dialog, proves the current grant and company reach.
         {
-            let client = self.pages.db.get().await.map_err(Error::from)?;
+            let client = db.get().await.map_err(Error::from)?;
             if crate::authorize(&**client, scope, company).await.is_err() {
                 self.pending_remove = None;
                 self.can_manage = false;
@@ -337,6 +358,7 @@ impl State {
             "configure" => self.outcome(
                 connector
                     .configure_connection(
+                        db,
                         scope,
                         company,
                         values.get("provider_id").map(String::as_str).unwrap_or(""),
@@ -347,7 +369,7 @@ impl State {
             "set_enabled" => {
                 if let Some(enabled) = values.get("enabled").and_then(|s| s.parse::<bool>().ok()) {
                     self.outcome(
-                        connector.set_enabled(scope, company, enabled).await,
+                        connector.set_enabled(db, scope, company, enabled).await,
                         if enabled {
                             "Connection enabled."
                         } else {
@@ -373,12 +395,12 @@ impl State {
                             Some(("The stored credential was kept.".into(), StatusKind::Info));
                     } else if secret.is_empty() {
                         self.outcome(
-                            connector.clear_credential(scope, company).await,
+                            connector.clear_credential(db, scope, company).await,
                             "Credential cleared.",
                         );
                     } else {
                         self.outcome(
-                            connector.put_credential(scope, company, secret).await,
+                            connector.put_credential(db, scope, company, secret).await,
                             "Credential saved.",
                         );
                     }
@@ -397,7 +419,7 @@ impl State {
                 let pending = self.pending_remove.take();
                 self.outcome(
                     if pending == Some(company) {
-                        connector.remove_connection(scope, company).await
+                        connector.remove_connection(db, scope, company).await
                     } else {
                         Err(ConnectorError::Conflict)
                     },
@@ -420,6 +442,7 @@ impl State {
                     };
                     match connector
                         .synchronise(
+                            db,
                             scope,
                             company,
                             &key,
@@ -452,7 +475,7 @@ impl State {
             }
             "resolve_issue" => {
                 let result = match params::positive_id(values.get("id").map(String::as_str)) {
-                    Some(id) => connector.resolve_issue(scope, company, id).await,
+                    Some(id) => connector.resolve_issue(db, scope, company, id).await,
                     None => Err(ConnectorError::NotFound),
                 };
                 self.outcome(result, "Issue marked resolved.");
@@ -473,7 +496,7 @@ impl State {
                     })
                 })();
                 let result = match parsed {
-                    Ok(update) => connector.put_sync_policy(scope, company, update).await,
+                    Ok(update) => connector.put_sync_policy(db, scope, company, update).await,
                     Err(error) => Err(error),
                 };
                 self.outcome(result, "Synchronisation policy saved.");
@@ -501,7 +524,11 @@ impl State {
                     })
                 })();
                 let result = match parsed {
-                    Ok(update) => connector.put_webhook_settings(scope, company, update).await,
+                    Ok(update) => {
+                        connector
+                            .put_webhook_settings(db, scope, company, update)
+                            .await
+                    }
                     Err(error) => Err(error),
                 };
                 self.outcome(result, "Webhook settings saved.");
@@ -516,7 +543,7 @@ impl State {
                 self.form_error = Some((event.into(), message.clone()));
             }
         }
-        self.refresh(scope).await
+        self.refresh(db, scope).await
     }
     fn query(&self) -> HashMap<String, String> {
         let mut query = self.list.to_params();
@@ -546,6 +573,7 @@ impl Page<Scope, Error> for Pages {
     fn render<'a>(&'a self, request: PageRequest<'a, Scope>) -> PageFuture<'a, Error> {
         Box::pin(async move {
             let state = State::new(
+                request.db,
                 self.clone(),
                 request.scope.ok_or(Error::Unauthorized)?,
                 request.query,
@@ -562,6 +590,7 @@ impl Page<Scope, Error> for Pages {
         Box::pin(async move {
             Ok(Some(Box::new(
                 State::new(
+                    request.db,
                     self.clone(),
                     request.scope.ok_or(Error::Unauthorized)?,
                     request.query,
@@ -575,9 +604,9 @@ impl LiveState<Scope, Error> for State {
     fn update<'a>(&'a mut self, request: LiveRequest<'a, Scope>) -> LiveFuture<'a, Error> {
         Box::pin(async move {
             match request.input {
-                LiveInput::Event(payload) => self.event(request.scope, payload).await?,
-                LiveInput::Params(query) => self.select(request.scope, query).await?,
-                LiveInput::Refresh => self.refresh(request.scope).await?,
+                LiveInput::Event(payload) => self.event(request.db, request.scope, payload).await?,
+                LiveInput::Params(query) => self.select(request.db, request.scope, query).await?,
+                LiveInput::Refresh => self.refresh(request.db, request.scope).await?,
             }
             Ok(LiveBody {
                 html: self.render()?,

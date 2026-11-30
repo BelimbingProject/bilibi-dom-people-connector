@@ -196,9 +196,15 @@ fn expect(condition: bool, message: &str) -> Result<()> {
         Err(Error::Internal)
     }
 }
-async fn pass(c: &Connector, s: &Scope, key: &str, mode: usize) -> Result<SyncRun> {
+async fn pass(
+    db: &mut bilibi_database::Db,
+    c: &Connector,
+    s: &Scope,
+    key: &str,
+    mode: usize,
+) -> Result<SyncRun> {
     MODE.store(mode, Ordering::SeqCst);
-    c.synchronise(s, 1, key, SyncOptions::default())
+    c.synchronise(db, s, 1, key, SyncOptions::default())
         .await
         .map_err(|e| {
             eprintln!("{key}: {e:?}");
@@ -212,22 +218,35 @@ async fn main() -> Result<()> {
     bilibi_core::link();
     bilibi_domains::link();
     bilibi_extensions::link();
-    let db = bilibi_database::pool(&url)?;
+    let pool = bilibi_database_pool::pool(&url)?;
+    let mut unit = pool.open();
+    let db = &mut unit;
     let modules = bilibi_module_registry::discover()?;
-    bilibi_web::verify_composition(&db).await?;
-    bilibi_database::migrate(&db, &modules).await?;
-    bilibi_walkthrough_fixture::install(&db).await?;
+    bilibi_web::verify_composition(db).await?;
+    bilibi_database::migrate(db, &modules).await?;
+    bilibi_walkthrough_fixture::install(db).await?;
     let mut services = Services::default();
-    services.provide("bootstrap.database", Arc::new(db.clone()))?;
+    services.provide(
+        "bootstrap.independent",
+        std::sync::Arc::new(pool.independent()),
+    )?;
+    services.provide(
+        "bootstrap.background",
+        std::sync::Arc::new(pool.background()),
+    )?;
+    services.provide(
+        bilibi_database::NOTIFICATIONS,
+        std::sync::Arc::new(pool.notifications()),
+    )?;
     services.provide("bootstrap.composition", Arc::new(bilibi_web::composition()))?;
     services.install(&modules)?;
     services
         .get::<bilibi_base::step_up::StepUp>(bilibi_base::step_up::SERVICE)?
         .set_enforced(false);
     let grants = services.get::<Grants>("base/authz.grants")?;
-    grants.reconcile().await?;
+    grants.reconcile(db).await?;
     let auth = services.get::<Authentication>("base/tenancy.authentication")?;
-    let client = db.get().await?;
+    let client = bilibi_walkthrough_fixture::checking().await?;
     let admin = auth
         .authenticate(&**client, 1, 4, "sync-proof".into())
         .await?;
@@ -240,6 +259,7 @@ async fn main() -> Result<()> {
     for key in [VIEW, MANAGE] {
         grants
             .set_direct(
+                db,
                 &admin,
                 1,
                 key,
@@ -293,17 +313,17 @@ async fn main() -> Result<()> {
         ports.clone(),
     )?);
     connector
-        .configure_connection(&manager, 1, NATIVE_PROVIDER_ID)
+        .configure_connection(db, &manager, 1, NATIVE_PROVIDER_ID)
         .await
         .map_err(|_| Error::Internal)?;
     connector
-        .set_enabled(&manager, 1, true)
+        .set_enabled(db, &manager, 1, true)
         .await
         .map_err(|_| Error::Internal)?;
     expect(
         matches!(
             connector
-                .synchronise(&viewer, 1, "denied", SyncOptions::default())
+                .synchronise(db, &viewer, 1, "denied", SyncOptions::default())
                 .await,
             Err(ConnectorError::Unauthorized)
         ),
@@ -312,7 +332,7 @@ async fn main() -> Result<()> {
     expect(
         matches!(
             connector
-                .synchronise(&manager, 1, "bad key", SyncOptions::default())
+                .synchronise(db, &manager, 1, "bad key", SyncOptions::default())
                 .await,
             Err(ConnectorError::InvalidIdempotencyKey)
         ),
@@ -321,7 +341,7 @@ async fn main() -> Result<()> {
     MODE.store(24, Ordering::SeqCst);
     expect(
         matches!(
-            connector.status(&manager, 1).await,
+            connector.status(db, &manager, 1).await,
             Err(ConnectorError::MappingChanged)
         ),
         "company read cannot redirect the platform company axis",
@@ -329,13 +349,13 @@ async fn main() -> Result<()> {
     expect(
         matches!(
             connector
-                .synchronise(&manager, 1, "platform-mismatch", SyncOptions::default())
+                .synchronise(db, &manager, 1, "platform-mismatch", SyncOptions::default())
                 .await,
             Err(ConnectorError::MappingChanged)
         ),
         "sync refuses a changed platform company axis before reserving a pass",
     )?;
-    let first = pass(&connector, &manager, "bootstrap", 0).await?;
+    let first = pass(db, &connector, &manager, "bootstrap", 0).await?;
     expect(
         first.state == RunState::Succeeded
             && first.pass == RunPass::Bootstrap
@@ -344,25 +364,28 @@ async fn main() -> Result<()> {
         "bootstrap applies company, employees and positions atomically",
     )?;
     let calls = CALLS.load(Ordering::SeqCst);
-    let replay = pass(&connector, &manager, "bootstrap", 0).await?;
+    let replay = pass(db, &connector, &manager, "bootstrap", 0).await?;
     expect(
         replay == first && CALLS.load(Ordering::SeqCst) == calls,
         "same key returns identical run without reading",
     )?;
     expect(
-        pass(&connector, &manager, "unchanged", 0).await?.unchanged == 5,
+        pass(db, &connector, &manager, "unchanged", 0)
+            .await?
+            .unchanged
+            == 5,
         "identical content is unchanged",
     )?;
     expect(
-        pass(&connector, &manager, "older", 1).await?.superseded == 3,
+        pass(db, &connector, &manager, "older", 1).await?.superseded == 3,
         "older observations never overwrite",
     )?;
     let before = connector
-        .sync_summary(&manager, 1)
+        .sync_summary(db, &manager, 1)
         .await
         .map_err(|_| Error::Internal)?
         .checkpoint_version;
-    let refused = pass(&connector, &manager, "all-refused", 2).await?;
+    let refused = pass(db, &connector, &manager, "all-refused", 2).await?;
     expect(
         refused.state == RunState::Refused
             && refused.refused == 1
@@ -376,7 +399,7 @@ async fn main() -> Result<()> {
         ("cursor-loop", 10, RunState::Failed),
         ("panic", 15, RunState::Failed),
     ] {
-        let r = pass(&connector, &manager, key, mode).await?;
+        let r = pass(db, &connector, &manager, key, mode).await?;
         expect(
             r.state == state,
             "non-current or broken adapter applies nothing",
@@ -384,22 +407,22 @@ async fn main() -> Result<()> {
     }
     expect(
         connector
-            .sync_summary(&manager, 1)
+            .sync_summary(db, &manager, 1)
             .await
             .map_err(|_| Error::Internal)?
             .checkpoint_version
             == before,
         "failed reads cannot move checkpoint",
     )?;
-    let org_stale = pass(&connector, &manager, "organisation-stale", 17).await?;
+    let org_stale = pass(db, &connector, &manager, "organisation-stale", 17).await?;
     expect(
         org_stale.state == RunState::Stale && org_stale.checkpoint_version.is_none(),
         "a later stale organisation stream discards the earlier directory stream",
     )?;
-    pass(&connector, &manager, "known-invalid", 19).await?;
+    pass(db, &connector, &manager, "known-invalid", 19).await?;
     expect(
         connector
-            .workforce(&manager, 1)
+            .workforce(db, &manager, 1)
             .await
             .map_err(|_| Error::Internal)?
             .require_current()
@@ -409,18 +432,21 @@ async fn main() -> Result<()> {
         "refused known identity is protected from snapshot deactivation",
     )?;
     expect(
-        pass(&connector, &manager, "wrong-company", 16).await?.state == RunState::Refused,
+        pass(db, &connector, &manager, "wrong-company", 16)
+            .await?
+            .state
+            == RunState::Refused,
         "foreign workforce company is refused",
     )?;
     expect(
-        pass(&connector, &manager, "partial-refusal", 13)
+        pass(db, &connector, &manager, "partial-refusal", 13)
             .await?
             .refused
             == 1,
         "a bad record does not discard accepted records",
     )?;
     expect(
-        pass(&connector, &manager, "organisation-unavailable", 4)
+        pass(db, &connector, &manager, "organisation-unavailable", 4)
             .await?
             .state
             == RunState::Unavailable,
@@ -443,11 +469,18 @@ async fn main() -> Result<()> {
             .expect("one provider"),
         ports.clone(),
     )?;
-    let undeclared = pass(&directory_connector, &manager, "undeclared-organisation", 0).await?;
+    let undeclared = pass(
+        db,
+        &directory_connector,
+        &manager,
+        "undeclared-organisation",
+        0,
+    )
+    .await?;
     expect(
         undeclared.refused == 1
             && directory_connector
-                .sync_summary(&manager, 1)
+                .sync_summary(db, &manager, 1)
                 .await
                 .map_err(|_| Error::Internal)?
                 .open_issues
@@ -455,9 +488,9 @@ async fn main() -> Result<()> {
                 .any(|i| i.kind == "organisation_unavailable"),
         "undeclared company records are refused and existing positions stay with an issue",
     )?;
-    pass(&connector, &manager, "position-multipage", 7).await?;
+    pass(db, &connector, &manager, "position-multipage", 7).await?;
     let records = connector
-        .workforce(&manager, 1)
+        .workforce(db, &manager, 1)
         .await
         .map_err(|_| Error::Internal)?
         .require_current()
@@ -470,9 +503,9 @@ async fn main() -> Result<()> {
             == 2,
         "multipage full positions do not deactivate missing positions",
     )?;
-    pass(&connector, &manager, "position-single-page", 6).await?;
+    pass(db, &connector, &manager, "position-single-page", 6).await?;
     let records = connector
-        .workforce(&manager, 1)
+        .workforce(db, &manager, 1)
         .await
         .map_err(|_| Error::Internal)?
         .require_current()
@@ -481,9 +514,9 @@ async fn main() -> Result<()> {
         records.len() == 2 && records.iter().all(|r| r.kind != RecordKind::Position),
         "single-page full read deactivates absent positions and employee",
     )?;
-    pass(&connector, &manager, "restore-records", 0).await?;
+    pass(db, &connector, &manager, "restore-records", 0).await?;
     expect(
-        pass(&connector, &manager, "deactivation", 11)
+        pass(db, &connector, &manager, "deactivation", 11)
             .await?
             .deactivated
             == 1,
@@ -491,6 +524,7 @@ async fn main() -> Result<()> {
     )?;
     let bad_policy = connector
         .put_sync_policy(
+            db,
             &manager,
             1,
             SyncPolicyUpdate {
@@ -509,7 +543,7 @@ async fn main() -> Result<()> {
     )?;
     expect(
         connector
-            .sync_summary(&manager, 1)
+            .sync_summary(db, &manager, 1)
             .await
             .map_err(|_| Error::Internal)?
             .policy
@@ -519,6 +553,7 @@ async fn main() -> Result<()> {
     )?;
     connector
         .put_sync_policy(
+            db,
             &manager,
             1,
             SyncPolicyUpdate {
@@ -528,11 +563,11 @@ async fn main() -> Result<()> {
         )
         .await
         .map_err(|_| Error::Internal)?;
-    pass(&connector, &manager, "old-watermark", 12).await?;
+    pass(db, &connector, &manager, "old-watermark", 12).await?;
     expect(
         matches!(
             connector
-                .workforce(&manager, 1)
+                .workforce(db, &manager, 1)
                 .await
                 .map_err(|_| Error::Internal)?
                 .freshness,
@@ -544,15 +579,16 @@ async fn main() -> Result<()> {
     MODE.store(9, Ordering::SeqCst);
     let c = connector.clone();
     let s = manager.clone();
+    let mut work = pool.open();
     let task = tokio::spawn(async move {
-        c.synchronise(&s, 1, "in-flight", SyncOptions::default())
+        c.synchronise(&mut work, &s, 1, "in-flight", SyncOptions::default())
             .await
     });
     ENTERED.notified().await;
     expect(
         matches!(
             connector
-                .synchronise(&manager, 1, "second-pass", SyncOptions::default())
+                .synchronise(db, &manager, 1, "second-pass", SyncOptions::default())
                 .await,
             Err(ConnectorError::SyncInProgress)
         ),
@@ -560,7 +596,7 @@ async fn main() -> Result<()> {
     )?;
     expect(
         connector
-            .synchronise(&manager, 1, "in-flight", SyncOptions::default())
+            .synchronise(db, &manager, 1, "in-flight", SyncOptions::default())
             .await
             .map_err(|_| Error::Internal)?
             .state
@@ -568,11 +604,11 @@ async fn main() -> Result<()> {
         "running key replay never calls adapter",
     )?;
     connector
-        .set_enabled(&manager, 1, false)
+        .set_enabled(db, &manager, 1, false)
         .await
         .map_err(|_| Error::Internal)?;
     connector
-        .set_enabled(&manager, 1, true)
+        .set_enabled(db, &manager, 1, true)
         .await
         .map_err(|_| Error::Internal)?;
     RELEASE.notify_one();
@@ -585,13 +621,13 @@ async fn main() -> Result<()> {
         "connection edit refuses late result",
     )?;
     connector
-        .set_enabled(&manager, 1, false)
+        .set_enabled(db, &manager, 1, false)
         .await
         .map_err(|_| Error::Internal)?;
     expect(
         matches!(
             connector
-                .workforce(&manager, 1)
+                .workforce(db, &manager, 1)
                 .await
                 .map_err(|_| Error::Internal)?
                 .freshness,
@@ -600,13 +636,14 @@ async fn main() -> Result<()> {
         "disabled connection withholds projection",
     )?;
     connector
-        .set_enabled(&manager, 1, true)
+        .set_enabled(db, &manager, 1, true)
         .await
         .map_err(|_| Error::Internal)?;
     expect(
         matches!(
             connector
                 .request_port(
+                    db,
                     &manager,
                     1,
                     NATIVE_PROVIDER_ID,
@@ -622,6 +659,7 @@ async fn main() -> Result<()> {
         matches!(
             connector
                 .request_port(
+                    db,
                     &manager,
                     1,
                     NATIVE_PROVIDER_ID,
@@ -634,7 +672,7 @@ async fn main() -> Result<()> {
         "read declaration never permits writes",
     )?;
     let issue = connector
-        .sync_summary(&manager, 1)
+        .sync_summary(db, &manager, 1)
         .await
         .map_err(|_| Error::Internal)?
         .open_issues
@@ -642,12 +680,12 @@ async fn main() -> Result<()> {
         .next()
         .ok_or(Error::Internal)?;
     connector
-        .resolve_issue(&manager, 1, issue.id)
+        .resolve_issue(db, &manager, 1, issue.id)
         .await
         .map_err(|_| Error::Internal)?;
     expect(
         !connector
-            .sync_summary(&manager, 1)
+            .sync_summary(db, &manager, 1)
             .await
             .map_err(|_| Error::Internal)?
             .open_issues
@@ -662,14 +700,14 @@ async fn main() -> Result<()> {
     client.execute("INSERT INTO people_connector_sync_runs (tenant_id,connection_id,platform_company_id,provider_id,idempotency_key,pass,state,started_at) VALUES (1,$1,1,'people.native','abandoned','incremental','running',now()-interval '2 hours')",&[&id]).await?;
     expect(
         connector
-            .sync_summary(&manager, 1)
+            .sync_summary(db, &manager, 1)
             .await
             .map_err(|_| Error::Internal)?
             .last_run
             .is_some(),
         "summary reads persisted runs",
     )?;
-    let unknown = pass(&connector, &manager, "abandoned", 0).await?;
+    let unknown = pass(db, &connector, &manager, "abandoned", 0).await?;
     expect(
         unknown.state == RunState::Unknown
             && unknown.reason.as_deref() == Some("no_outcome_recorded"),
@@ -677,7 +715,7 @@ async fn main() -> Result<()> {
     )?;
     expect(
         connector
-            .sync_summary(&manager, 1)
+            .sync_summary(db, &manager, 1)
             .await
             .map_err(|_| Error::Internal)?
             .open_issues
@@ -688,13 +726,14 @@ async fn main() -> Result<()> {
     MODE.store(9, Ordering::SeqCst);
     let c = connector.clone();
     let s = manager.clone();
+    let mut work = pool.open();
     let delayed = tokio::spawn(async move {
-        c.synchronise(&s, 1, "timed-out-worker", SyncOptions::default())
+        c.synchronise(&mut work, &s, 1, "timed-out-worker", SyncOptions::default())
             .await
     });
     ENTERED.notified().await;
     client.execute("UPDATE people_connector_sync_runs SET started_at=now()-interval '2 hours' WHERE tenant_id=1 AND connection_id=$1 AND idempotency_key='timed-out-worker'",&[&id]).await?;
-    pass(&connector, &manager, "after-timeout", 0).await?;
+    pass(db, &connector, &manager, "after-timeout", 0).await?;
     RELEASE.notify_one();
     expect(
         delayed
@@ -709,6 +748,7 @@ async fn main() -> Result<()> {
     expect(
         connector
             .synchronise(
+                db,
                 &manager,
                 1,
                 "bootstrap-deactivation",
@@ -727,6 +767,7 @@ async fn main() -> Result<()> {
     expect(
         connector
             .synchronise(
+                db,
                 &manager,
                 1,
                 "forced-full",
@@ -743,6 +784,7 @@ async fn main() -> Result<()> {
     )?;
     let mismatch = connector
         .synchronise(
+            db,
             &manager,
             1,
             "fenced",
@@ -757,7 +799,7 @@ async fn main() -> Result<()> {
         "recovery checkpoint fence refuses moved checkpoint",
     )?;
     expect(
-        pass(&connector, &manager, "empty", 8).await?.state == RunState::Succeeded,
+        pass(db, &connector, &manager, "empty", 8).await?.state == RunState::Succeeded,
         "empty full read records warning and deactivates",
     )?;
     let audit: i64 = client
@@ -769,7 +811,7 @@ async fn main() -> Result<()> {
         .get(0);
     expect(audit > 20, "sync mutations captured in Base Audit")?;
     connector
-        .remove_connection(&manager, 1)
+        .remove_connection(db, &manager, 1)
         .await
         .map_err(|_| Error::Internal)?;
     let left:i64=client.query_one("SELECT (SELECT count(*) FROM people_connector_sync_runs WHERE tenant_id=1 AND connection_id=$1)+(SELECT count(*) FROM people_connector_workforce_records WHERE tenant_id=1 AND connection_id=$1)+(SELECT count(*) FROM people_connector_sync_checkpoints WHERE tenant_id=1 AND connection_id=$1)+(SELECT count(*) FROM people_connector_reconciliation_issues WHERE tenant_id=1 AND connection_id=$1)",&[&id]).await?.get(0);
@@ -782,6 +824,7 @@ async fn main() -> Result<()> {
     ] {
         grants
             .set_direct(
+                db,
                 &admin,
                 1,
                 key,

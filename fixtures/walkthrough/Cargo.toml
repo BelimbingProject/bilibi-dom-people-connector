@@ -15,6 +15,7 @@ bilibi-authz.workspace = true
 bilibi-base.workspace = true
 bilibi-core.workspace = true
 bilibi-database.workspace = true
+bilibi-database-pool.workspace = true
 bilibi-domains.workspace = true
 bilibi-extensions.workspace = true
 bilibi-module-registry.workspace = true

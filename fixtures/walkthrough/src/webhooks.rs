@@ -59,6 +59,7 @@ static COMPANY_PORT: Contribution = Contribution::new(
     },
 );
 
+#[derive(Clone)]
 struct Request {
     headers: Vec<(String, Vec<u8>)>,
     body: Vec<u8>,
@@ -135,10 +136,10 @@ impl Request {
             remote_ip: None,
         }
     }
-    async fn accepted(&self, handler: &WebhookService) -> bool {
+    async fn accepted(&self, db: &mut bilibi_database::Db, handler: &WebhookService) -> bool {
         let delivery = self.delivery();
-        match handler.0.verify(&delivery).await {
-            Ok(proof) => handler.0.handle(&delivery, proof).await.is_ok(),
+        match handler.0.verify(db, &delivery).await {
+            Ok(proof) => handler.0.handle(db, &delivery, proof).await.is_ok(),
             Err(_) => false,
         }
     }
@@ -192,22 +193,31 @@ pub async fn run(url: &str) -> Outcome {
     bilibi_core::link();
     bilibi_domains::link();
     bilibi_extensions::link();
-    let db = bilibi_database::pool(url)?;
+    let pool = bilibi_database_pool::pool(url)?;
+    let mut unit = pool.open();
+    let db = &mut unit;
     let modules = bilibi_module_registry::discover()?;
-    bilibi_web::verify_composition(&db).await?;
-    bilibi_database::migrate(&db, &modules).await?;
-    bilibi_walkthrough_fixture::install(&db).await?;
+    bilibi_web::verify_composition(db).await?;
+    bilibi_database::migrate(db, &modules).await?;
+    bilibi_walkthrough_fixture::install(db).await?;
     let mut services = Services::default();
-    services.provide("bootstrap.database", Arc::new(db.clone()))?;
+    services.provide(
+        "bootstrap.independent",
+        std::sync::Arc::new(pool.independent()),
+    )?;
+    services.provide(
+        "bootstrap.background",
+        std::sync::Arc::new(pool.background()),
+    )?;
     services.provide("bootstrap.composition", Arc::new(bilibi_web::composition()))?;
     services.install(&modules)?;
     services
         .get::<bilibi_base::step_up::StepUp>(bilibi_base::step_up::SERVICE)?
         .set_enforced(false);
     let grants = services.get::<Grants>("base/authz.grants")?;
-    grants.reconcile().await?;
+    grants.reconcile(db).await?;
     let auth = services.get::<Authentication>("base/tenancy.authentication")?;
-    let client = db.get().await?;
+    let client = bilibi_walkthrough_fixture::checking().await?;
     let admin = auth
         .authenticate(&**client, 1, 4, "webhook-proof".into())
         .await?;
@@ -223,6 +233,7 @@ pub async fn run(url: &str) -> Outcome {
     for key in [VIEW, MANAGE] {
         grants
             .set_direct(
+                db,
                 &admin,
                 1,
                 key,
@@ -234,6 +245,7 @@ pub async fn run(url: &str) -> Outcome {
     }
     grants
         .set_direct(
+            db,
             &admin,
             2,
             VIEW,
@@ -244,6 +256,7 @@ pub async fn run(url: &str) -> Outcome {
         .await?;
     grants
         .set_direct(
+            db,
             &admin,
             7,
             MANAGE,
@@ -286,20 +299,20 @@ pub async fn run(url: &str) -> Outcome {
     let handler = services.get::<WebhookService>(WEBHOOK_SERVICE)?;
     expect(
         connector
-            .webhook_summary(&manager, 1)
+            .webhook_summary(db, &manager, 1)
             .await?
             .max_skew_seconds
             == 300,
         "disconnected summary has default clock allowance",
     )?;
     connector
-        .configure_connection(&manager, 1, NATIVE_PROVIDER_ID)
+        .configure_connection(db, &manager, 1, NATIVE_PROVIDER_ID)
         .await?;
-    connector.set_enabled(&manager, 1, true).await?;
+    connector.set_enabled(db, &manager, 1, true).await?;
     expect(
         matches!(
             connector
-                .put_webhook_settings(&viewer, 1, WebhookSettingsUpdate::default())
+                .put_webhook_settings(db, &viewer, 1, WebhookSettingsUpdate::default())
                 .await,
             Err(ConnectorError::Unauthorized)
         ),
@@ -308,7 +321,7 @@ pub async fn run(url: &str) -> Outcome {
     expect(
         matches!(
             connector
-                .put_webhook_settings(&contractor, 1, WebhookSettingsUpdate::default())
+                .put_webhook_settings(db, &contractor, 1, WebhookSettingsUpdate::default())
                 .await,
             Err(ConnectorError::Unauthorized)
         ),
@@ -317,7 +330,7 @@ pub async fn run(url: &str) -> Outcome {
     expect(
         matches!(
             connector
-                .put_webhook_settings(&manager, 100, WebhookSettingsUpdate::default())
+                .put_webhook_settings(db, &manager, 100, WebhookSettingsUpdate::default())
                 .await,
             Err(ConnectorError::NotFound)
         ),
@@ -327,6 +340,7 @@ pub async fn run(url: &str) -> Outcome {
         matches!(
             connector
                 .put_webhook_settings(
+                    db,
                     &manager,
                     1,
                     WebhookSettingsUpdate {
@@ -344,6 +358,7 @@ pub async fn run(url: &str) -> Outcome {
             matches!(
                 connector
                     .put_webhook_settings(
+                        db,
                         &manager,
                         1,
                         WebhookSettingsUpdate {
@@ -362,6 +377,7 @@ pub async fn run(url: &str) -> Outcome {
             matches!(
                 connector
                     .put_webhook_settings(
+                        db,
                         &manager,
                         1,
                         WebhookSettingsUpdate {
@@ -387,6 +403,7 @@ pub async fn run(url: &str) -> Outcome {
     );
     let policy = connector
         .put_webhook_settings(
+            db,
             &manager,
             1,
             WebhookSettingsUpdate {
@@ -409,6 +426,7 @@ pub async fn run(url: &str) -> Outcome {
         matches!(
             connector
                 .put_webhook_settings(
+                    db,
                     &manager,
                     1,
                     WebhookSettingsUpdate {
@@ -432,7 +450,6 @@ pub async fn run(url: &str) -> Outcome {
             "base/artifacts.store",
             services.get::<bilibi_base::artifacts::Artifacts>("base/artifacts.store")?,
         )?;
-        controlled_services.provide("base/database.pool", Arc::new(db.clone()))?;
         controlled_services.provide(
             "base/database.mutations",
             services.get::<bilibi_database::MutationBoundary>("base/database.mutations")?,
@@ -453,13 +470,17 @@ pub async fn run(url: &str) -> Outcome {
             ports.clone(),
         )?);
         expect(
-            controlled.webhook_summary(&manager, 1).await?.secret_stored,
+            controlled
+                .webhook_summary(db, &manager, 1)
+                .await?
+                .secret_stored,
             "summary remains masked with a missing or wrong installation key",
         )?;
         let before:Value=client.query_one("SELECT webhook_secret FROM people_connector_connections WHERE tenant_id=1 AND platform_company_id=1",&[]).await?.get(0);
         expect(
             controlled
                 .put_webhook_settings(
+                    db,
                     &manager,
                     1,
                     WebhookSettingsUpdate {
@@ -478,12 +499,13 @@ pub async fn run(url: &str) -> Outcome {
         )?;
         expect(
             !Request::new(&secret)
-                .accepted(&WebhookService(controlled.clone()))
+                .accepted(db, &WebhookService(controlled.clone()))
                 .await,
             "missing or wrong installation key refuses machine verification",
         )?;
         let cleared = controlled
             .put_webhook_settings(
+                db,
                 &manager,
                 1,
                 WebhookSettingsUpdate {
@@ -499,6 +521,7 @@ pub async fn run(url: &str) -> Outcome {
         )?;
         connector
             .put_webhook_settings(
+                db,
                 &manager,
                 1,
                 WebhookSettingsUpdate {
@@ -513,7 +536,7 @@ pub async fn run(url: &str) -> Outcome {
 
     let request = Request::new(&secret);
     expect(
-        request.accepted(&handler).await,
+        request.accepted(db, &handler).await,
         "first signed directory notification is received",
     )?;
     expect(
@@ -521,25 +544,25 @@ pub async fn run(url: &str) -> Outcome {
         "first receipt atomically stores one nonce and delivery",
     )?;
     expect(
-        !request.accepted(&handler).await,
+        !request.accepted(db, &handler).await,
         "used nonce always refuses",
     )?;
     let retry = request.retry(&secret);
     expect(
-        retry.accepted(&handler).await && counts(&db).await? == (2, 1),
+        retry.accepted(db, &handler).await && counts(&db).await? == (2, 1),
         "new nonce and identical delivery bytes acknowledge a duplicate",
     )?;
     let mut conflict = request.retry(&secret);
     conflict.body = b"{ \"event\": \"directory.changed\" }".to_vec();
     conflict.sign(&secret);
     expect(
-        !conflict.accepted(&handler).await && counts(&db).await? == (2, 1),
+        !conflict.accepted(db, &handler).await && counts(&db).await? == (2, 1),
         "different raw whitespace for a delivery refuses without consuming its nonce",
     )?;
     conflict.body = BODY.to_vec();
     conflict.sign(&secret);
     expect(
-        conflict.accepted(&handler).await,
+        conflict.accepted(db, &handler).await,
         "the refused conflict's nonce is still usable with the original bytes",
     )?;
 
@@ -551,7 +574,7 @@ pub async fn run(url: &str) -> Outcome {
     );
     boundary_keys.sign(&secret);
     expect(
-        boundary_keys.accepted(&handler).await,
+        boundary_keys.accepted(db, &handler).await,
         "one-character and 100-character keys accept every permitted punctuation",
     )?;
     let baseline = counts(&db).await?;
@@ -559,7 +582,7 @@ pub async fn run(url: &str) -> Outcome {
         let mut missing = Request::new(&secret);
         missing.headers.remove(index);
         expect(
-            !missing.accepted(&handler).await,
+            !missing.accepted(db, &handler).await,
             "each signing header is required",
         )?;
         let mut duplicate = Request::new(&secret);
@@ -567,7 +590,7 @@ pub async fn run(url: &str) -> Outcome {
         extra.0 = extra.0.to_uppercase();
         duplicate.headers.push(extra);
         expect(
-            !duplicate.accepted(&handler).await,
+            !duplicate.accepted(db, &handler).await,
             "each differently cased duplicate signing header refuses",
         )?;
     }
@@ -587,7 +610,7 @@ pub async fn run(url: &str) -> Outcome {
             invalid.set(name, value.as_bytes());
             invalid.sign(&secret);
             expect(
-                !invalid.accepted(&handler).await,
+                !invalid.accepted(db, &handler).await,
                 "numeric headers enforce positive ASCII decimals of at most 18 digits",
             )?;
         }
@@ -604,7 +627,7 @@ pub async fn run(url: &str) -> Outcome {
             invalid.set(name, value.as_bytes());
             invalid.sign(&secret);
             expect(
-                !invalid.accepted(&handler).await,
+                !invalid.accepted(db, &handler).await,
                 "nonce and delivery key shapes are enforced",
             )?;
         }
@@ -618,7 +641,7 @@ pub async fn run(url: &str) -> Outcome {
         stale.set("x-people-timestamp", timestamp.to_string().as_bytes());
         stale.sign(&secret);
         expect(
-            !stale.accepted(&handler).await,
+            !stale.accepted(db, &handler).await,
             "past, future and 18-digit out-of-window timestamps refuse",
         )?;
     }
@@ -632,24 +655,24 @@ pub async fn run(url: &str) -> Outcome {
         let mut invalid = Request::new(&secret);
         invalid.set("x-people-signature", signature.as_bytes());
         expect(
-            !invalid.accepted(&handler).await,
+            !invalid.accepted(db, &handler).await,
             "signature shape and full HMAC tag are enforced",
         )?;
     }
     let mut get = Request::new(&secret);
     get.method = "GET";
-    expect(!get.accepted(&handler).await, "non-POST method refuses")?;
+    expect(!get.accepted(db, &handler).await, "non-POST method refuses")?;
     let mut invalid_utf8 = Request::new(&secret);
     invalid_utf8.set("x-people-nonce", &[255]);
     invalid_utf8.sign(&secret);
     expect(
-        !invalid_utf8.accepted(&handler).await,
+        !invalid_utf8.accepted(db, &handler).await,
         "invalid UTF-8 header refuses",
     )?;
     let mut tampered = Request::new(&secret);
     tampered.body.push(b'\n');
     expect(
-        !tampered.accepted(&handler).await,
+        !tampered.accepted(db, &handler).await,
         "body bytes cannot be changed after signing",
     )?;
     for field in [
@@ -667,7 +690,7 @@ pub async fn run(url: &str) -> Outcome {
         };
         tampered.set(field, value.as_bytes());
         expect(
-            !tampered.accepted(&handler).await,
+            !tampered.accepted(db, &handler).await,
             "routing and attempt fields cannot be changed after signing",
         )?;
     }
@@ -683,11 +706,11 @@ pub async fn run(url: &str) -> Outcome {
         invalid.sign(&secret);
         let raw = invalid.delivery();
         expect(
-            handler.0.verify(&raw).await.is_ok(),
+            handler.0.verify(db, &raw).await.is_ok(),
             "signature verification happens before JSON decoding",
         )?;
         expect(
-            !invalid.accepted(&handler).await,
+            !invalid.accepted(db, &handler).await,
             "signed unsupported body refuses in handling",
         )?;
     }
@@ -706,11 +729,12 @@ pub async fn run(url: &str) -> Outcome {
     let raw = rotation.delivery();
     let proof = handler
         .0
-        .verify(&raw)
+        .verify(db, &raw)
         .await
         .map_err(|_| "verification failed")?;
     connector
         .put_webhook_settings(
+            db,
             &manager,
             1,
             WebhookSettingsUpdate {
@@ -720,18 +744,19 @@ pub async fn run(url: &str) -> Outcome {
         )
         .await?;
     expect(
-        handler.0.handle(&raw, proof).await.is_err(),
+        handler.0.handle(db, &raw, proof).await.is_err(),
         "secret rotation between callbacks refuses the old signature",
     )?;
     let disabled = Request::new(&replacement);
     let raw = disabled.delivery();
     let proof = handler
         .0
-        .verify(&raw)
+        .verify(db, &raw)
         .await
         .map_err(|_| "verification failed")?;
     connector
         .put_webhook_settings(
+            db,
             &manager,
             1,
             WebhookSettingsUpdate {
@@ -741,11 +766,12 @@ pub async fn run(url: &str) -> Outcome {
         )
         .await?;
     expect(
-        handler.0.handle(&raw, proof).await.is_err(),
+        handler.0.handle(db, &raw, proof).await.is_err(),
         "disabling intake between callbacks refuses handling",
     )?;
     connector
         .put_webhook_settings(
+            db,
             &manager,
             1,
             WebhookSettingsUpdate {
@@ -756,12 +782,20 @@ pub async fn run(url: &str) -> Outcome {
         )
         .await?;
     expect(
-        !request.accepted(&handler).await,
+        !request.accepted(db, &handler).await,
         "nonce history survives secret rotation",
     )?;
 
     let parallel = Request::new(&secret);
-    let (a, b) = tokio::join!(parallel.accepted(&handler), parallel.accepted(&handler));
+    let first = parallel.clone();
+    let first_handler = WebhookService(handler.0.clone());
+    let second_handler = WebhookService(handler.0.clone());
+    let (a, b) = bilibi_walkthrough_fixture::race(
+        &pool,
+        |mut work| async move { first.accepted(&mut work, &first_handler).await },
+        |mut work| async move { parallel.accepted(&mut work, &second_handler).await },
+    )
+    .await?;
     expect(
         a != b,
         "concurrent requests with the same nonce serialize and only one succeeds",
@@ -769,7 +803,14 @@ pub async fn run(url: &str) -> Outcome {
     let parallel = Request::new(&secret);
     let retry = parallel.retry(&secret);
     let before = counts(&db).await?;
-    let (a, b) = tokio::join!(parallel.accepted(&handler), retry.accepted(&handler));
+    let first_handler = WebhookService(handler.0.clone());
+    let second_handler = WebhookService(handler.0.clone());
+    let (a, b) = bilibi_walkthrough_fixture::race(
+        &pool,
+        |mut work| async move { parallel.accepted(&mut work, &first_handler).await },
+        |mut work| async move { retry.accepted(&mut work, &second_handler).await },
+    )
+    .await?;
     expect(
         a && b && counts(&db).await? == (before.0 + 2, before.1 + 1),
         "concurrent delivery retries store one receipt and two nonces",
@@ -780,12 +821,12 @@ pub async fn run(url: &str) -> Outcome {
     let before = counts(&db).await?;
     client.batch_execute("CREATE FUNCTION kc3_refuse_action() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.event='people-connector.webhook' THEN RAISE EXCEPTION 'receipt audit unavailable'; END IF; RETURN NEW; END $$; CREATE TRIGGER kc3_refuse_action BEFORE INSERT ON base_audit_actions FOR EACH ROW EXECUTE FUNCTION kc3_refuse_action()").await?;
     expect(
-        !rollback.accepted(&handler).await && counts(&db).await? == before,
+        !rollback.accepted(db, &handler).await && counts(&db).await? == before,
         "audit failure rolls back the nonce and receipt",
     )?;
     client.batch_execute("DROP TRIGGER kc3_refuse_action ON base_audit_actions; DROP FUNCTION kc3_refuse_action()").await?;
     expect(
-        rollback.accepted(&handler).await,
+        rollback.accepted(db, &handler).await,
         "retry succeeds after audit recovers with no spent nonce",
     )?;
     let nonce_hash = digest(rollback.value("x-people-nonce"));
@@ -840,6 +881,7 @@ pub async fn run(url: &str) -> Outcome {
         let bounded = secret.repeat(64)[..size].to_owned();
         connector
             .put_webhook_settings(
+                db,
                 &manager,
                 1,
                 WebhookSettingsUpdate {
@@ -850,12 +892,13 @@ pub async fn run(url: &str) -> Outcome {
             )
             .await?;
         expect(
-            Request::new(&bounded).accepted(&handler).await,
+            Request::new(&bounded).accepted(db, &handler).await,
             "minimum and maximum secret/skew settings accept a signed notification",
         )?;
     }
     connector
         .put_webhook_settings(
+            db,
             &manager,
             1,
             WebhookSettingsUpdate {
@@ -868,9 +911,9 @@ pub async fn run(url: &str) -> Outcome {
 
     // Connection lifecycle must clear policy without erasing replay history.
     connector
-        .configure_connection(&manager, 1, "fixture.other")
+        .configure_connection(db, &manager, 1, "fixture.other")
         .await?;
-    let summary = connector.webhook_summary(&manager, 1).await?;
+    let summary = connector.webhook_summary(db, &manager, 1).await?;
     expect(
         !summary.enabled && !summary.secret_stored && summary.max_skew_seconds == 300,
         "provider change clears all webhook policy values",
@@ -878,18 +921,19 @@ pub async fn run(url: &str) -> Outcome {
     expect(
         matches!(
             connector
-                .put_webhook_settings(&manager, 1, WebhookSettingsUpdate::default())
+                .put_webhook_settings(db, &manager, 1, WebhookSettingsUpdate::default())
                 .await,
             Err(ConnectorError::Unsupported)
         ),
         "foreign provider cannot configure native intake",
     )?;
     connector
-        .configure_connection(&manager, 1, NATIVE_PROVIDER_ID)
+        .configure_connection(db, &manager, 1, NATIVE_PROVIDER_ID)
         .await?;
-    connector.set_enabled(&manager, 1, true).await?;
+    connector.set_enabled(db, &manager, 1, true).await?;
     connector
         .put_webhook_settings(
+            db,
             &manager,
             1,
             WebhookSettingsUpdate {
@@ -901,28 +945,29 @@ pub async fn run(url: &str) -> Outcome {
         .await?;
     MAPPING.store(2000, Ordering::SeqCst);
     connector
-        .configure_connection(&manager, 1, NATIVE_PROVIDER_ID)
+        .configure_connection(db, &manager, 1, NATIVE_PROVIDER_ID)
         .await?;
-    let summary = connector.webhook_summary(&manager, 1).await?;
+    let summary = connector.webhook_summary(db, &manager, 1).await?;
     expect(
         !summary.enabled && !summary.secret_stored,
         "mapping change clears signing policy",
     )?;
-    connector.remove_connection(&manager, 1).await?;
+    connector.remove_connection(db, &manager, 1).await?;
     expect(
         counts(&db).await? == (0, 0),
         "removing a connection captures and clears all replay history",
     )?;
     connector
-        .configure_connection(&manager, 1, NATIVE_PROVIDER_ID)
+        .configure_connection(db, &manager, 1, NATIVE_PROVIDER_ID)
         .await?;
-    connector.set_enabled(&manager, 1, true).await?;
+    connector.set_enabled(db, &manager, 1, true).await?;
     expect(
-        !Request::new(&secret).accepted(&handler).await,
+        !Request::new(&secret).accepted(db, &handler).await,
         "recreated connection requires a new configured policy",
     )?;
     connector
         .put_webhook_settings(
+            db,
             &manager,
             1,
             WebhookSettingsUpdate {
@@ -977,7 +1022,7 @@ pub async fn run(url: &str) -> Outcome {
     }
     expect(
         connector
-            .webhook_summary(&manager, 1)
+            .webhook_summary(db, &manager, 1)
             .await?
             .last_received_at
             .is_some()

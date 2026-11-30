@@ -1,6 +1,6 @@
 //! Bilimbi Connector.Retention: bounded, independently committed retention with retry holds.
 use crate::{authorize, connections, require_writable, Connector, ConnectorError, Result};
-use bilibi_database::{Change, Error, MutationTransaction};
+use bilibi_database::{Change, Db, Error, MutationTransaction};
 use bilibi_party_ids::OrganisationId;
 use bilibi_settings::Target;
 use bilibi_tenancy::Scope;
@@ -152,19 +152,25 @@ impl Connector {
         serde_json::from_value(Value::Object(values))
             .map_err(|_| ConnectorError::InvalidRetentionPolicy)
     }
-    pub async fn retention_policy(&self, scope: &Scope, company: i64) -> Result<RetentionPolicy> {
-        let client = self.db.get().await.map_err(Error::from)?;
+    pub async fn retention_policy(
+        &self,
+        db: &Db,
+        scope: &Scope,
+        company: i64,
+    ) -> Result<RetentionPolicy> {
+        let client = db.get().await.map_err(Error::from)?;
         authorize(&**client, scope, company).await?;
         self.retention_values(&**client, scope, company).await
     }
     /// Partial update: unknown fields, fractional numbers and out-of-range values refuse atomically.
     pub async fn put_retention_policy(
         &self,
+        db: &mut Db,
         scope: &Scope,
         company: i64,
         changes: &serde_json::Map<String, Value>,
     ) -> Result<RetentionPolicy> {
-        let mut client = self.db.get().await.map_err(Error::from)?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         authorize(&**client, scope, company).await?;
         for (field, value) in changes {
             let Some((_, _, _, max, nullable)) = RETENTION_FIELDS.iter().find(|f| f.0 == field)
@@ -178,7 +184,7 @@ impl Connector {
             }
         }
         let mut tx = self
-            .begin(&mut client, scope, "people-connector.retention.policy")
+            .begin(client, scope, "people-connector.retention.policy")
             .await?;
         require_writable(&tx, scope, company).await?;
         connections::find(tx.sql(), scope.tenant(), company, true).await?;
@@ -208,10 +214,10 @@ impl Connector {
         Ok(policy)
     }
     /// Every candidate commits separately. Failed rows are held so later batches can advance.
-    pub async fn purge(&self, scope: &Scope, company: i64) -> Result<PurgeResult> {
-        let mut client = self.db.get().await.map_err(Error::from)?;
+    pub async fn purge(&self, db: &mut Db, scope: &Scope, company: i64) -> Result<PurgeResult> {
+        let client = db.get_mut().await.map_err(Error::from)?;
         let tx = self
-            .begin(&mut client, scope, "people-connector.retention.started")
+            .begin(client, scope, "people-connector.retention.started")
             .await?;
         require_writable(&tx, scope, company).await?;
         connections::find(tx.sql(), scope.tenant(), company, true).await?;
@@ -225,16 +231,15 @@ impl Connector {
         )
         .await?;
         tx.commit().await?;
-        drop(client);
         let mut result = PurgeResult::default();
         for kind in [Kind::Sync, Kind::Webhook, Kind::Nonce, Kind::File] {
             let rows = {
-                let client = self.db.get().await.map_err(Error::from)?;
+                let client = db.get().await.map_err(Error::from)?;
                 candidates(&**client, scope, company, kind, policy, None, false).await?
             };
             for row in rows {
                 let id = id(&row)?;
-                let outcome = self.purge_retained_row(scope, company, kind, &id).await;
+                let outcome = self.purge_retained_row(db, scope, company, kind, &id).await;
                 let record = RetentionRecord {
                     kind: kind.name().into(),
                     id: id.clone(),
@@ -250,7 +255,8 @@ impl Connector {
                             ConnectorError::Unauthorized => "unauthorized",
                             _ => "record_unavailable",
                         };
-                        self.retain_failure(scope, company, kind, &id, code).await?;
+                        self.retain_failure(db, scope, company, kind, &id, code)
+                            .await?;
                         let reason=match error {
                             ConnectorError::ArtifactCleanupFailed=>ConnectorError::ArtifactCleanupFailed.to_string(),
                             ConnectorError::NoLongerEligible=>ConnectorError::NoLongerEligible.to_string(),
@@ -269,6 +275,7 @@ impl Connector {
     }
     async fn purge_retained_row(
         &self,
+        db: &mut Db,
         scope: &Scope,
         company: i64,
         kind: Kind,
@@ -276,7 +283,7 @@ impl Connector {
     ) -> Result<()> {
         if matches!(kind, Kind::File) {
             let row = {
-                let client = self.db.get().await.map_err(Error::from)?;
+                let client = db.get().await.map_err(Error::from)?;
                 authorize(&**client, scope, company).await?;
                 let p = self.retention_values(&**client, scope, company).await?;
                 candidates(&**client, scope, company, kind, p, Some(id), false)
@@ -286,12 +293,13 @@ impl Connector {
             };
             // Artifacts commits tombstoning and byte cleanup before we can remove its authorization receipt.
             if let Some(artifact) = row["artifact_id"].as_str() {
-                self.cleanup_retained_file(scope, company, artifact).await?;
+                self.cleanup_retained_file(db, scope, company, artifact)
+                    .await?;
             }
         }
-        let mut client = self.db.get().await.map_err(Error::from)?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         let mut tx = self
-            .begin(&mut client, scope, "people-connector.retention.purged")
+            .begin(client, scope, "people-connector.retention.purged")
             .await?;
         require_writable(&tx, scope, company).await?;
         connections::find(tx.sql(), scope.tenant(), company, true).await?;
@@ -325,15 +333,16 @@ impl Connector {
     }
     async fn retain_failure(
         &self,
+        db: &mut Db,
         scope: &Scope,
         company: i64,
         kind: Kind,
         id: &str,
         reason: &str,
     ) -> Result<()> {
-        let mut client = self.db.get().await.map_err(Error::from)?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         let mut tx = self
-            .begin(&mut client, scope, "people-connector.retention.failed")
+            .begin(client, scope, "people-connector.retention.failed")
             .await?;
         require_writable(&tx, scope, company).await?;
         connections::find(tx.sql(), scope.tenant(), company, true).await?;

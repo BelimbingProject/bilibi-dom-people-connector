@@ -96,19 +96,28 @@ pub async fn backup_walkthrough() -> Result<()> {
     bilibi_core::link();
     bilibi_domains::link();
     bilibi_extensions::link();
-    let db = bilibi_database::pool(&url)?;
+    let pool = bilibi_database_pool::pool(&url)?;
+    let mut unit = pool.open();
+    let db = &mut unit;
     let modules = bilibi_module_registry::discover()?;
-    bilibi_database::migrate(&db, &modules).await?;
-    bilibi_walkthrough_fixture::install(&db).await?;
+    bilibi_database::migrate(db, &modules).await?;
+    bilibi_walkthrough_fixture::install(db).await?;
     let mut services = Services::default();
-    services.provide("bootstrap.database", Arc::new(db.clone()))?;
+    services.provide(
+        "bootstrap.independent",
+        std::sync::Arc::new(pool.independent()),
+    )?;
+    services.provide(
+        "bootstrap.background",
+        std::sync::Arc::new(pool.background()),
+    )?;
     services.provide("bootstrap.composition", Arc::new(bilibi_web::composition()))?;
     services.install(&modules)?;
     services
         .get::<bilibi_base::step_up::StepUp>(bilibi_base::step_up::SERVICE)?
         .set_enforced(false);
     let auth = services.get::<Authentication>("base/tenancy.authentication")?;
-    let mut client = db.get().await?;
+    let mut client = bilibi_walkthrough_fixture::checking().await?;
     let admin = auth
         .authenticate(&**client, 1, 4, "backups-fixture".into())
         .await?;
@@ -119,10 +128,11 @@ pub async fn backup_walkthrough() -> Result<()> {
         .authenticate(&**client, 1, 2, "backups-fixture".into())
         .await?;
     let grants = services.get::<Grants>("base/authz.grants")?;
-    grants.reconcile().await?;
+    grants.reconcile(db).await?;
     for key in [VIEW, MANAGE] {
         grants
             .set_direct(
+                db,
                 &admin,
                 1,
                 key,
@@ -204,7 +214,7 @@ pub async fn backup_walkthrough() -> Result<()> {
         ports,
     )?;
     connector
-        .configure_connection(&manager, 1, NATIVE_PROVIDER_ID)
+        .configure_connection(db, &manager, 1, NATIVE_PROVIDER_ID)
         .await?;
     let backup = connector.backups();
     let mut tx = boundary
@@ -224,12 +234,12 @@ pub async fn backup_walkthrough() -> Result<()> {
         .await?;
     tx.commit().await?;
     require(
-        backup.create(&manager, 1).await.is_err(),
+        backup.create(db, &manager, 1).await.is_err(),
         "storage outage refuses backup publication",
     )?;
     require(
         backup
-            .summary(&manager, 1)
+            .summary(db, &manager, 1)
             .await?
             .records
             .first()
@@ -254,16 +264,17 @@ pub async fn backup_walkthrough() -> Result<()> {
     tx.commit().await?;
 
     require(
-        backup.create(&viewer, 1).await.is_err(),
+        backup.create(db, &viewer, 1).await.is_err(),
         "viewer cannot back up",
     )?;
     require(
-        backup.summary(&manager, 100).await.is_err(),
+        backup.summary(db, &manager, 100).await.is_err(),
         "foreign company is hidden",
     )?;
     require(
         backup
             .configure(
+                db,
                 &manager,
                 1,
                 BackupPolicy {
@@ -278,6 +289,7 @@ pub async fn backup_walkthrough() -> Result<()> {
     )?;
     backup
         .configure(
+            db,
             &manager,
             1,
             BackupPolicy {
@@ -289,6 +301,7 @@ pub async fn backup_walkthrough() -> Result<()> {
         .await?;
     backup
         .configure(
+            db,
             &manager,
             1,
             BackupPolicyUpdate {
@@ -299,6 +312,7 @@ pub async fn backup_walkthrough() -> Result<()> {
         .await?;
     let policy = backup
         .configure(
+            db,
             &manager,
             1,
             BackupPolicyUpdate {
@@ -313,6 +327,7 @@ pub async fn backup_walkthrough() -> Result<()> {
     )?;
     backup
         .configure(
+            db,
             &manager,
             1,
             BackupPolicy {
@@ -325,23 +340,23 @@ pub async fn backup_walkthrough() -> Result<()> {
     client.execute("INSERT INTO people_connector_sync_runs (tenant_id,connection_id,platform_company_id,provider_id,idempotency_key,pass,state,started_at) SELECT tenant_id,id,platform_company_id,provider_id,'backup-proof-running','bootstrap','running',clock_timestamp() FROM people_connector_connections WHERE tenant_id=1 AND platform_company_id=1",&[]).await?;
     require(
         matches!(
-            backup.create(&manager, 1).await,
+            backup.create(db, &manager, 1).await,
             Err(ConnectorError::SyncInProgress)
         ),
         "running sync prevents backup reservation",
     )?;
     client.execute("DELETE FROM people_connector_sync_runs WHERE tenant_id=1 AND idempotency_key='backup-proof-running'",&[]).await?;
-    let empty = backup.create(&manager, 1).await?;
-    let preview = backup.preview(&manager, 1, &empty.id).await?;
+    let empty = backup.create(db, &manager, 1).await?;
+    let preview = backup.preview(db, &manager, 1, &empty.id).await?;
     require(
         backup
-            .restore(&manager, 1, &empty.id, &preview.token, false)
+            .restore(db, &manager, 1, &empty.id, &preview.token, false)
             .await
             .is_err(),
         "restore requires explicit confirmation",
     )?;
     let restored = backup
-        .restore(&manager, 1, &empty.id, &preview.token, true)
+        .restore(db, &manager, 1, &empty.id, &preview.token, true)
         .await?;
     require(!restored.replayed, "empty checkpoint restores once")?;
     let generation: i64 = client
@@ -357,27 +372,27 @@ pub async fn backup_walkthrough() -> Result<()> {
     )?;
     require(
         matches!(
-            backup.recover(&manager, 1, &empty.id).await,
+            backup.recover(db, &manager, 1, &empty.id).await,
             Err(ConnectorError::Disconnected)
         ),
         "disabled recovery is refused",
     )?;
-    connector.set_enabled(&manager, 1, true).await?;
-    let run = backup.recover(&manager, 1, &empty.id).await?;
+    connector.set_enabled(db, &manager, 1, true).await?;
+    let run = backup.recover(db, &manager, 1, &empty.id).await?;
     require(
         run.state == RunState::Succeeded && run.pass == RunPass::Bootstrap,
         "restored empty checkpoint bootstraps through ordinary sync",
     )?;
-    let replay = backup.recover(&manager, 1, &empty.id).await?;
+    let replay = backup.recover(db, &manager, 1, &empty.id).await?;
     require(
         replay.id == run.id,
         "recovery replays its recorded sync run",
     )?;
     connector
-        .synchronise(&manager, 1, "backup-followup", SyncOptions::default())
+        .synchronise(db, &manager, 1, "backup-followup", SyncOptions::default())
         .await?;
     require(
-        backup.recover(&manager, 1, &empty.id).await?.id == run.id,
+        backup.recover(db, &manager, 1, &empty.id).await?.id == run.id,
         "recovery replay survives later checkpoint advancement",
     )?;
     let secret = format!("fixture-secret-{}", jiff::Timestamp::now().as_nanosecond());
@@ -400,6 +415,7 @@ pub async fn backup_walkthrough() -> Result<()> {
     let webhook_secret = format!("webhook-{secret}{secret}");
     connector
         .put_webhook_settings(
+            db,
             &manager,
             1,
             WebhookSettingsUpdate {
@@ -409,7 +425,7 @@ pub async fn backup_walkthrough() -> Result<()> {
             },
         )
         .await?;
-    let receipt = backup.create(&manager, 1).await?;
+    let receipt = backup.create(db, &manager, 1).await?;
     require(
         receipt.expires_at.parse::<jiff::Timestamp>()?.as_second()
             - jiff::Timestamp::now().as_second()
@@ -442,6 +458,7 @@ pub async fn backup_walkthrough() -> Result<()> {
     )?;
     connector
         .put_webhook_settings(
+            db,
             &manager,
             1,
             WebhookSettingsUpdate {
@@ -452,7 +469,7 @@ pub async fn backup_walkthrough() -> Result<()> {
         .await?;
 
     client.execute("UPDATE people_connector_workforce_records SET name='Changed after backup',active=false WHERE tenant_id=1 AND kind='employee'",&[]).await?;
-    let preview = backup.preview(&manager, 1, &receipt.id).await?;
+    let preview = backup.preview(db, &manager, 1, &receipt.id).await?;
     require(
         preview
             .changes
@@ -463,7 +480,7 @@ pub async fn backup_walkthrough() -> Result<()> {
     require(
         matches!(
             backup
-                .restore(&admin, 1, &receipt.id, &preview.token, true)
+                .restore(db, &admin, 1, &receipt.id, &preview.token, true)
                 .await,
             Err(ConnectorError::InvalidConfirmation)
         ),
@@ -472,7 +489,7 @@ pub async fn backup_walkthrough() -> Result<()> {
     require(
         matches!(
             backup
-                .restore(&manager, 1, &receipt.id, "wrong-token", true)
+                .restore(db, &manager, 1, &receipt.id, "wrong-token", true)
                 .await,
             Err(ConnectorError::InvalidConfirmation)
         ),
@@ -480,6 +497,7 @@ pub async fn backup_walkthrough() -> Result<()> {
     )?;
     connector
         .put_sync_policy(
+            db,
             &manager,
             1,
             SyncPolicyUpdate {
@@ -491,29 +509,29 @@ pub async fn backup_walkthrough() -> Result<()> {
     require(
         matches!(
             backup
-                .restore(&manager, 1, &receipt.id, &preview.token, true)
+                .restore(db, &manager, 1, &receipt.id, &preview.token, true)
                 .await,
             Err(ConnectorError::PreviewChanged)
         ),
         "changed reviewed state refuses restore",
     )?;
-    let preview = backup.preview(&manager, 1, &receipt.id).await?;
+    let preview = backup.preview(db, &manager, 1, &receipt.id).await?;
     client.execute("UPDATE people_connector_backups SET preview_expires_at=clock_timestamp()-interval '1 minute' WHERE tenant_id=1 AND id=$1::text::uuid",&[&receipt.id]).await?;
     require(
         matches!(
             backup
-                .restore(&manager, 1, &receipt.id, &preview.token, true)
+                .restore(db, &manager, 1, &receipt.id, &preview.token, true)
                 .await,
             Err(ConnectorError::PreviewExpired)
         ),
         "expired preview is refused",
     )?;
-    let old = backup.preview(&manager, 1, &receipt.id).await?;
-    let preview = backup.preview(&manager, 1, &receipt.id).await?;
+    let old = backup.preview(db, &manager, 1, &receipt.id).await?;
+    let preview = backup.preview(db, &manager, 1, &receipt.id).await?;
     require(
         matches!(
             backup
-                .restore(&manager, 1, &receipt.id, &old.token, true)
+                .restore(db, &manager, 1, &receipt.id, &old.token, true)
                 .await,
             Err(ConnectorError::InvalidConfirmation)
         ),
@@ -523,22 +541,34 @@ pub async fn backup_walkthrough() -> Result<()> {
     client.batch_execute("CREATE FUNCTION backup_proof_refuse_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.event='people-connector.backup.restored' THEN RAISE EXCEPTION 'fixture audit outage'; END IF; RETURN NEW; END $$; CREATE TRIGGER backup_proof_audit BEFORE INSERT ON base_audit_actions FOR EACH ROW EXECUTE FUNCTION backup_proof_refuse_audit()").await?;
     require(
         backup
-            .restore(&manager, 1, &receipt.id, &preview.token, true)
+            .restore(db, &manager, 1, &receipt.id, &preview.token, true)
             .await
             .is_err(),
         "audit failure refuses restore",
     )?;
     let unchanged:bool=client.query_one("SELECT name='Changed after backup' AND NOT active FROM people_connector_workforce_records WHERE tenant_id=1 AND kind='employee'",&[]).await?.get(0);
     require(
-        unchanged && connector.sync_summary(&manager, 1).await?.policy.page_limit == 17,
+        unchanged
+            && connector
+                .sync_summary(db, &manager, 1)
+                .await?
+                .policy
+                .page_limit
+                == 17,
         "failed restore rolls directory and settings back together",
     )?;
     client.batch_execute("DROP TRIGGER backup_proof_audit ON base_audit_actions; DROP FUNCTION backup_proof_refuse_audit()").await?;
     let restored = backup
-        .restore(&manager, 1, &receipt.id, &preview.token, true)
+        .restore(db, &manager, 1, &receipt.id, &preview.token, true)
         .await?;
     require(
-        !restored.replayed && connector.sync_summary(&manager, 1).await?.policy.page_limit == 250,
+        !restored.replayed
+            && connector
+                .sync_summary(db, &manager, 1)
+                .await?
+                .policy
+                .page_limit
+                == 250,
         "confirmed restore replaces settings",
     )?;
     let restored_fact:bool=client.query_one("SELECT name='Fixture directory fact' AND active FROM people_connector_workforce_records WHERE tenant_id=1 AND kind='employee'",&[]).await?.get(0);
@@ -547,10 +577,10 @@ pub async fn backup_walkthrough() -> Result<()> {
         "confirmed restore replaces projections atomically",
     )?;
     require(
-        !connector.status(&manager, 1).await?.credential_stored,
+        !connector.status(db, &manager, 1).await?.credential_stored,
         "restore clears the excluded stored credential",
     )?;
-    let webhook = connector.webhook_summary(&manager, 1).await?;
+    let webhook = connector.webhook_summary(db, &manager, 1).await?;
     require(
         !webhook.enabled && !webhook.secret_stored && webhook.max_skew_seconds == 600,
         "restore clears webhook secret, disables intake and restores signing window",
@@ -558,20 +588,21 @@ pub async fn backup_walkthrough() -> Result<()> {
 
     require(
         backup
-            .restore(&manager, 1, &receipt.id, &preview.token, true)
+            .restore(db, &manager, 1, &receipt.id, &preview.token, true)
             .await?
             .replayed,
         "confirmed restore replays without applying twice",
     )?;
     require(
         matches!(
-            backup.preview(&manager, 1, &receipt.id).await,
+            backup.preview(db, &manager, 1, &receipt.id).await,
             Err(ConnectorError::AlreadyRestored)
         ),
         "a restored backup cannot mint another preview",
     )?;
     connector
         .synchronise(
+            db,
             &manager,
             1,
             "before-backup-recovery",
@@ -580,12 +611,12 @@ pub async fn backup_walkthrough() -> Result<()> {
         .await?;
     require(
         matches!(
-            backup.recover(&manager, 1, &receipt.id).await,
+            backup.recover(db, &manager, 1, &receipt.id).await,
             Err(ConnectorError::CheckpointMoved)
         ),
         "intervening sync fences an unused recovery",
     )?;
-    let ready = backup.create(&manager, 1).await?;
+    let ready = backup.create(db, &manager, 1).await?;
     let original =
         std::fs::read(std::path::Path::new(&root).join(ready.artifact_id.as_ref().unwrap()))?;
     std::fs::write(
@@ -594,7 +625,7 @@ pub async fn backup_walkthrough() -> Result<()> {
     )?;
     require(
         matches!(
-            backup.preview(&manager, 1, &ready.id).await,
+            backup.preview(db, &manager, 1, &ready.id).await,
             Err(ConnectorError::BackupIntegrity)
         ),
         "tampered artifact refuses preview",
@@ -605,7 +636,7 @@ pub async fn backup_walkthrough() -> Result<()> {
     )?;
     client.execute("UPDATE people_connector_backups SET expires_at=clock_timestamp()-interval '1 minute' WHERE tenant_id=1 AND id=$1::text::uuid",&[&ready.id]).await?;
     require(
-        backup.preview(&manager, 1, &ready.id).await.is_err(),
+        backup.preview(db, &manager, 1, &ready.id).await.is_err(),
         "expired receipt refuses preview",
     )?;
     // Replace one artifact with a directory to exercise actual Artifacts delete failures.
@@ -625,14 +656,14 @@ pub async fn backup_walkthrough() -> Result<()> {
         )
         .await?;
     tx.commit().await?;
-    let purge = backup.purge_expired(&manager, 1).await?;
+    let purge = backup.purge_expired(db, &manager, 1).await?;
     require(
         purge.errors.contains(&ready.id),
         "failed byte deletion is recorded on receipt",
     )?;
     require(
         backup
-            .summary(&manager, 1)
+            .summary(db, &manager, 1)
             .await?
             .holds
             .iter()
@@ -641,33 +672,33 @@ pub async fn backup_walkthrough() -> Result<()> {
     )?;
     require(
         !backup
-            .purge_expired(&manager, 1)
+            .purge_expired(db, &manager, 1)
             .await?
             .errors
             .contains(&ready.id),
         "held receipt is excluded from automatic batches",
     )?;
     std::fs::remove_dir(&path)?;
-    backup.retry_purge(&manager, 1, &ready.id).await?;
+    backup.retry_purge(db, &manager, 1, &ready.id).await?;
     require(
         backup
-            .summary(&manager, 1)
+            .summary(db, &manager, 1)
             .await?
             .records
             .iter()
             .any(|r| r.id == ready.id && r.state == "purged"),
         "retry releases cleanup hold and preserves purged receipt",
     )?;
-    let before_removal = backup.create(&manager, 1).await?;
-    let preview = backup.preview(&manager, 1, &before_removal.id).await?;
-    connector.remove_connection(&manager, 1).await?;
+    let before_removal = backup.create(db, &manager, 1).await?;
+    let preview = backup.preview(db, &manager, 1, &before_removal.id).await?;
+    connector.remove_connection(db, &manager, 1).await?;
     connector
-        .configure_connection(&manager, 1, NATIVE_PROVIDER_ID)
+        .configure_connection(db, &manager, 1, NATIVE_PROVIDER_ID)
         .await?;
     require(
         matches!(
             backup
-                .restore(&manager, 1, &before_removal.id, &preview.token, true)
+                .restore(db, &manager, 1, &before_removal.id, &preview.token, true)
                 .await,
             Err(ConnectorError::ConnectionChanged)
         ),
@@ -675,15 +706,15 @@ pub async fn backup_walkthrough() -> Result<()> {
     )?;
     require(
         backup
-            .summary(&manager, 1)
+            .summary(db, &manager, 1)
             .await?
             .records
             .iter()
             .any(|r| r.id == before_removal.id),
         "receipts survive connection removal",
     )?;
-    connector.set_enabled(&manager, 1, true).await?;
-    let browser = backup.create(&manager, 1).await?;
+    connector.set_enabled(db, &manager, 1, true).await?;
+    let browser = backup.create(db, &manager, 1).await?;
     println!("Browser-ready backup {}", browser.id);
     println!("Backup walkthrough completed");
     Ok(())

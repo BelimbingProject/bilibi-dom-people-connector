@@ -1,7 +1,8 @@
 //! KV1: Bilimbi Connector workflows through the installed catalog and real People port.
 //! This proof consumes People's own walkthrough records; it never owns a People dependency.
 use bilibi_authz::grants::Grants;
-use bilibi_database::{pool, Error, MutationBoundary};
+use bilibi_database::{Error, MutationBoundary};
+use bilibi_database_pool::pool;
 use bilibi_module_registry::Services;
 use bilibi_people_connector_connector::*;
 use bilibi_tenancy::{Authentication, Scope};
@@ -47,8 +48,9 @@ async fn retained(client: &tokio_postgres::Client) -> Result<Value> {
     Ok(Value::Object(value))
 }
 
-async fn intake(c: &Connector, scope: &Scope) -> Result<()> {
+async fn intake(db: &mut bilibi_database::Db, c: &Connector, scope: &Scope) -> Result<()> {
     c.put_webhook_settings(
+        db,
         scope,
         1,
         WebhookSettingsUpdate {
@@ -109,18 +111,27 @@ pub(super) async fn run(url: &str, action: &str) -> Result<()> {
     bilibi_core::link();
     bilibi_domains::link();
     bilibi_extensions::link();
-    let db = pool(url)?;
+    let pool = pool(url)?;
+    let mut unit = pool.open();
+    let db = &mut unit;
     let modules = bilibi_module_registry::discover()?;
-    let migrations = bilibi_database::migrate(&db, &modules).await?;
+    let migrations = bilibi_database::migrate(db, &modules).await?;
     let mut services = Services::default();
-    services.provide("bootstrap.database", Arc::new(db.clone()))?;
+    services.provide(
+        "bootstrap.independent",
+        std::sync::Arc::new(pool.independent()),
+    )?;
+    services.provide(
+        "bootstrap.background",
+        std::sync::Arc::new(pool.background()),
+    )?;
     services.provide("bootstrap.composition", Arc::new(bilibi_web::composition()))?;
     services.install(&modules)?;
     services
         .get::<bilibi_base::step_up::StepUp>(bilibi_base::step_up::SERVICE)?
         .set_enforced(false);
     let auth = services.get::<Authentication>("base/tenancy.authentication")?;
-    let mut client = db.get().await?;
+    let mut client = bilibi_walkthrough_fixture::checking().await?;
     let admin = auth
         .authenticate(&**client, 1, 4, "KV1 walkthrough".into())
         .await?;
@@ -128,10 +139,11 @@ pub(super) async fn run(url: &str, action: &str) -> Result<()> {
         .authenticate(&**client, 1, 1, "KV1 walkthrough".into())
         .await?;
     let grants = services.get::<Grants>("base/authz.grants")?;
-    grants.reconcile().await?;
+    grants.reconcile(db).await?;
     for key in [VIEW, MANAGE] {
         grants
             .set_direct(
+                db,
                 &admin,
                 1,
                 key,
@@ -143,6 +155,7 @@ pub(super) async fn run(url: &str, action: &str) -> Result<()> {
     }
     grants
         .set_direct(
+            db,
             &admin,
             2,
             VIEW,
@@ -160,7 +173,7 @@ pub(super) async fn run(url: &str, action: &str) -> Result<()> {
             let before = retained(&client).await?;
             prove(
                 matches!(
-                    c.synchronise(&manager, 1, "kv1-absent", SyncOptions::default())
+                    c.synchronise(db, &manager, 1, "kv1-absent", SyncOptions::default())
                         .await,
                     Err(ConnectorError::PeopleUnavailable)
                 ),
@@ -168,7 +181,7 @@ pub(super) async fn run(url: &str, action: &str) -> Result<()> {
             )?;
             prove(
                 matches!(
-                    c.status(&manager, 1).await,
+                    c.status(db, &manager, 1).await,
                     Err(ConnectorError::PeopleUnavailable)
                 ),
                 "status explains People is absent",
@@ -206,6 +219,7 @@ pub(super) async fn run(url: &str, action: &str) -> Result<()> {
                 let rendered = page
                     .0
                     .render(PageRequest {
+                        db,
                         operation,
                         scope: Some(&manager),
                         path: &path,
@@ -237,13 +251,13 @@ pub(super) async fn run(url: &str, action: &str) -> Result<()> {
                 "remount retains exact Connector data",
             )?;
             prove(
-                c.status(&manager, 1).await?.state == ConnectionState::Enabled,
+                c.status(db, &manager, 1).await?.state == ConnectionState::Enabled,
                 "remounted connection remains enabled",
             )?;
             return Ok(());
         }
         "delivery" => {
-            intake(&c, &manager).await?;
+            intake(db, &c, &manager).await?;
             let secret = std::env::var("KV1_WEBHOOK_SECRET")?;
             let port = std::env::var("WEBHOOK_PROOF_PORT")?.parse()?;
             let body = r#"{"event":"directory.changed"}"#;
@@ -325,10 +339,11 @@ pub(super) async fn run(url: &str, action: &str) -> Result<()> {
             .await?;
     }
     tx.commit().await?;
-    c.configure_connection(&manager, 1, NATIVE_PROVIDER_ID)
+    c.configure_connection(db, &manager, 1, NATIVE_PROVIDER_ID)
         .await?;
-    c.set_enabled(&manager, 1, true).await?;
+    c.set_enabled(db, &manager, 1, true).await?;
     c.put_sync_policy(
+        db,
         &manager,
         1,
         SyncPolicyUpdate {
@@ -339,20 +354,21 @@ pub(super) async fn run(url: &str, action: &str) -> Result<()> {
     .await?;
     let key = format!("kv1-{}", uuid::Uuid::new_v4());
     let first = c
-        .synchronise(&manager, 1, &key, SyncOptions::default())
+        .synchronise(db, &manager, 1, &key, SyncOptions::default())
         .await?;
     prove(
         first.state == RunState::Succeeded && first.refused == 0 && first.applied >= 3,
         "native sync applies working employees and company",
     )?;
     prove(
-        c.synchronise(&manager, 1, &key, SyncOptions::default())
+        c.synchronise(db, &manager, 1, &key, SyncOptions::default())
             .await?
             == first,
         "same sync key returns the recorded run",
     )?;
     let full = c
         .synchronise(
+            db,
             &manager,
             1,
             &format!("{key}-full"),
@@ -366,7 +382,7 @@ pub(super) async fn run(url: &str, action: &str) -> Result<()> {
         full.state == RunState::Succeeded && full.refused == 0,
         "full native read succeeds",
     )?;
-    let records = c.workforce(&manager, 1).await?.require_current()?;
+    let records = c.workforce(db, &manager, 1).await?.require_current()?;
     prove(
         records.iter().any(|r| r.kind == RecordKind::Company)
             && records
@@ -377,6 +393,7 @@ pub(super) async fn run(url: &str, action: &str) -> Result<()> {
         "projection contains real Workforce records",
     )?;
     c.put_file_policy(
+        db,
         &manager,
         1,
         FilePolicy {
@@ -388,9 +405,9 @@ pub(super) async fn run(url: &str, action: &str) -> Result<()> {
         },
     )
     .await?;
-    let export = c.export_file(&manager, 1).await?;
+    let export = c.export_file(db, &manager, 1).await?;
     let bytes = c
-        .download_file(&manager, 1, &export.receipt.id)
+        .download_file(db, &manager, 1, &export.receipt.id)
         .await?
         .bytes;
     let document: Value = serde_json::from_slice(&bytes)?;
@@ -401,58 +418,58 @@ pub(super) async fn run(url: &str, action: &str) -> Result<()> {
         "export downloads the complete native projection",
     )?;
     std::fs::write(Path::new(&root).join("directory.json"), &bytes)?;
-    let imported = c.import_file(&manager, 1, &bytes).await?;
+    let imported = c.import_file(db, &manager, 1, &bytes).await?;
     prove(
         imported.receipt.state == "ready" && !imported.replayed,
         "native export imports for review",
     )?;
     prove(
-        c.import_file(&manager, 1, &bytes).await?.replayed,
+        c.import_file(db, &manager, 1, &bytes).await?.replayed,
         "identical import replays its receipt",
     )?;
-    intake(&c, &manager).await?;
+    intake(db, &c, &manager).await?;
     let backup = c.backups();
-    let saved = backup.create(&manager, 1).await?;
+    let saved = backup.create(db, &manager, 1).await?;
     prove(
         saved.state == "ready",
         "backup publishes a private snapshot",
     )?;
-    let generation = c.sync_summary(&manager, 1).await?.checkpoint_version;
-    let preview = backup.preview(&manager, 1, &saved.id).await?;
+    let generation = c.sync_summary(db, &manager, 1).await?.checkpoint_version;
+    let preview = backup.preview(db, &manager, 1, &saved.id).await?;
     prove(
         !backup
-            .restore(&manager, 1, &saved.id, &preview.token, true)
+            .restore(db, &manager, 1, &saved.id, &preview.token, true)
             .await?
             .replayed,
         "previewed restore commits once",
     )?;
-    let webhook = c.webhook_summary(&manager, 1).await?;
+    let webhook = c.webhook_summary(db, &manager, 1).await?;
     prove(
         !webhook.enabled && !webhook.secret_stored,
         "restore disables intake and clears signing secret",
     )?;
     prove(
-        c.sync_summary(&manager, 1).await?.checkpoint_version > generation,
+        c.sync_summary(db, &manager, 1).await?.checkpoint_version > generation,
         "restore advances checkpoint generation",
     )?;
     prove(
         backup
-            .restore(&manager, 1, &saved.id, &preview.token, true)
+            .restore(db, &manager, 1, &saved.id, &preview.token, true)
             .await?
             .replayed,
         "restore retry acknowledges without applying twice",
     )?;
-    let recovered = backup.recover(&manager, 1, &saved.id).await?;
+    let recovered = backup.recover(db, &manager, 1, &saved.id).await?;
     prove(
         recovered.state == RunState::Succeeded,
         "recovery synchronises the restored native checkpoint",
     )?;
     prove(
-        backup.recover(&manager, 1, &saved.id).await? == recovered,
+        backup.recover(db, &manager, 1, &saved.id).await? == recovered,
         "recovery key replays its recorded run",
     )?;
     prove(
-        !c.run_doctor(&manager, 1).await?.checks.is_empty(),
+        !c.run_doctor(db, &manager, 1).await?.checks.is_empty(),
         "doctor checks the real native connection",
     )?;
     std::fs::write(

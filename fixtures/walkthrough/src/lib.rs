@@ -24,7 +24,8 @@
 //! Never a product dependency, and never run against a real install: the
 //! Platform fixture refuses a database that already holds other accounts.
 use bilibi_authz::grants::Grants;
-use bilibi_database::{pool, Result};
+use bilibi_database::Result;
+use bilibi_database_pool::pool;
 use bilibi_module_registry::Services;
 use bilibi_people_connector_connector::{
     ConnectionState, Connector, ConnectorError, Status, MANAGE, NATIVE_PROVIDER_ID, SERVICE, VIEW,
@@ -107,40 +108,40 @@ async fn refused(client: &tokio_postgres::Client, step: &str, sql: &str) {
 
 /// The full connection lifecycle, reached only while the People directory
 /// port answers for the company.
-async fn lifecycle(connector: &Connector, manager: &Scope) {
+async fn lifecycle(db: &mut bilibi_database::Db, connector: &Connector, manager: &Scope) {
     show(
         "manager stores a credential for the native provider",
         connector
-            .put_credential(manager, COMPANY, "not-a-real-secret")
+            .put_credential(db, manager, COMPANY, "not-a-real-secret")
             .await,
     );
     show(
         "manager clears the credential of the native provider",
-        connector.clear_credential(manager, COMPANY).await,
+        connector.clear_credential(db, manager, COMPANY).await,
     );
     let enabled = show_status(
         "manager enables the connection",
-        connector.set_enabled(manager, COMPANY, true).await,
+        connector.set_enabled(db, manager, COMPANY, true).await,
     );
     if enabled.is_some_and(|status| status.state == ConnectionState::Enabled) {
         show_status(
             "manager chooses the native provider again (an unchanged mapping stays enabled)",
             connector
-                .configure_connection(manager, COMPANY, NATIVE_PROVIDER_ID)
+                .configure_connection(db, manager, COMPANY, NATIVE_PROVIDER_ID)
                 .await,
         );
     }
     show_status(
         "manager disables the connection",
-        connector.set_enabled(manager, COMPANY, false).await,
+        connector.set_enabled(db, manager, COMPANY, false).await,
     );
     show(
         "manager removes the connection",
-        connector.remove_connection(manager, COMPANY).await,
+        connector.remove_connection(db, manager, COMPANY).await,
     );
     show_status(
         "manager reads the status after removal",
-        connector.status(manager, COMPANY).await,
+        connector.status(db, manager, COMPANY).await,
     );
 }
 
@@ -150,18 +151,31 @@ pub async fn run(url: &str) -> Result<()> {
     bilibi_core::link();
     bilibi_domains::link();
     bilibi_extensions::link();
-    let db = pool(url)?;
+    let pool = pool(url)?;
+    let mut unit = pool.open();
+    let db = &mut unit;
     let modules = bilibi_module_registry::discover()?;
-    bilibi_web::verify_composition(&db).await?;
-    let migrated = bilibi_database::migrate(&db, &modules).await?;
+    bilibi_web::verify_composition(db).await?;
+    let migrated = bilibi_database::migrate(db, &modules).await?;
     println!(
         "mounted Domain modules: {:?}; {} migration(s) applied",
         bilibi_domains::MODULES,
         migrated.applied.len()
     );
-    bilibi_walkthrough_fixture::install(&db).await?;
+    bilibi_walkthrough_fixture::install(db).await?;
     let mut services = Services::default();
-    services.provide("bootstrap.database", Arc::new(db.clone()))?;
+    services.provide(
+        "bootstrap.independent",
+        std::sync::Arc::new(pool.independent()),
+    )?;
+    services.provide(
+        "bootstrap.background",
+        std::sync::Arc::new(pool.background()),
+    )?;
+    services.provide(
+        bilibi_database::NOTIFICATIONS,
+        std::sync::Arc::new(pool.notifications()),
+    )?;
     // What this program is made of, for Base Software's status and reviews.
     services.provide("bootstrap.composition", Arc::new(bilibi_web::composition()))?;
     services.install(&modules)?;
@@ -173,11 +187,11 @@ pub async fn run(url: &str) -> Result<()> {
             .set_enforced(false);
     }
     let grants = services.get::<Grants>("base/authz.grants")?;
-    grants.reconcile().await?;
+    grants.reconcile(db).await?;
     let authentication = services.get::<Authentication>("base/tenancy.authentication")?;
     let connector = services.get::<Connector>(SERVICE)?;
 
-    let client = db.get().await?;
+    let client = bilibi_walkthrough_fixture::checking().await?;
     let admin = authentication
         .authenticate(&**client, TENANT, ADMIN, "walkthrough".into())
         .await?;
@@ -186,6 +200,7 @@ pub async fn run(url: &str) -> Result<()> {
     for key in [VIEW, MANAGE] {
         grants
             .set_direct(
+                db,
                 &admin,
                 MANAGER,
                 key,
@@ -197,6 +212,7 @@ pub async fn run(url: &str) -> Result<()> {
     }
     grants
         .set_direct(
+            db,
             &admin,
             VIEWER,
             VIEW,
@@ -247,28 +263,28 @@ pub async fn run(url: &str) -> Result<()> {
     // Reads and writes, in Bilimbi's order of checks.
     show_status(
         &format!("manager reads the status of company {COMPANY}"),
-        connector.status(&manager, COMPANY).await,
+        connector.status(db, &manager, COMPANY).await,
     );
     show_status(
         "viewer chooses the native provider for company 001 (no manage grant)",
         connector
-            .configure_connection(&viewer, COMPANY, NATIVE_PROVIDER_ID)
+            .configure_connection(db, &viewer, COMPANY, NATIVE_PROVIDER_ID)
             .await,
     );
     show_status(
         "manager chooses an uninstalled provider for company 001",
         connector
-            .configure_connection(&manager, COMPANY, "people.remote")
+            .configure_connection(db, &manager, COMPANY, "people.remote")
             .await,
     );
     let configured = show_status(
         "manager chooses the native provider for company 001",
         connector
-            .configure_connection(&manager, COMPANY, NATIVE_PROVIDER_ID)
+            .configure_connection(db, &manager, COMPANY, NATIVE_PROVIDER_ID)
             .await,
     );
     if configured.is_some() {
-        lifecycle(&connector, &manager).await;
+        lifecycle(db, &connector, &manager).await;
     } else {
         println!(
             "(the connection paths above the port refusal cannot be reached until a mounted People provides {}; with it mounted this walkthrough stores, enables, disables and removes the connection)",
@@ -277,22 +293,22 @@ pub async fn run(url: &str) -> Result<()> {
         show(
             "manager stores a credential for company 001 without a connection",
             connector
-                .put_credential(&manager, COMPANY, "not-a-real-secret")
+                .put_credential(db, &manager, COMPANY, "not-a-real-secret")
                 .await,
         );
         show_status(
             "manager enables company 001 without a connection",
-            connector.set_enabled(&manager, COMPANY, true).await,
+            connector.set_enabled(db, &manager, COMPANY, true).await,
         );
         show(
             "manager removes the connection of company 001 without one",
-            connector.remove_connection(&manager, COMPANY).await,
+            connector.remove_connection(db, &manager, COMPANY).await,
         );
     }
     show_status(
         &format!("contractor chooses the native provider for company {OTHER_COMPANY} (no grant)"),
         connector
-            .configure_connection(&contractor, OTHER_COMPANY, NATIVE_PROVIDER_ID)
+            .configure_connection(db, &contractor, OTHER_COMPANY, NATIVE_PROVIDER_ID)
             .await,
     );
     show_status(
@@ -300,7 +316,7 @@ pub async fn run(url: &str) -> Result<()> {
             "manager chooses the native provider for company {OTHER_COMPANY} (tenant-wide reach)"
         ),
         connector
-            .configure_connection(&manager, OTHER_COMPANY, NATIVE_PROVIDER_ID)
+            .configure_connection(db, &manager, OTHER_COMPANY, NATIVE_PROVIDER_ID)
             .await,
     );
     show_status(
@@ -308,12 +324,12 @@ pub async fn run(url: &str) -> Result<()> {
             "manager chooses the native provider for company {OTHER_TENANT_COMPANY} (another tenant)"
         ),
         connector
-            .configure_connection(&manager, OTHER_TENANT_COMPANY, NATIVE_PROVIDER_ID)
+            .configure_connection(db, &manager, OTHER_TENANT_COMPANY, NATIVE_PROVIDER_ID)
             .await,
     );
     show_status(
         &format!("viewer reads the status of company {COMPANY}"),
-        connector.status(&viewer, COMPANY).await,
+        connector.status(db, &viewer, COMPANY).await,
     );
 
     // What PostgreSQL refuses on its own, through statements the facade never

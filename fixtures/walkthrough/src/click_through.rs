@@ -1,7 +1,8 @@
 //! KU1: company-target and refusal checks through the installed live page services.
 //! Run after People's workforce-settings setup and the Connector's mounted sweep.
 use bilibi_authz::grants::Grants;
-use bilibi_database::{pool, Error};
+use bilibi_database::Error;
+use bilibi_database_pool::pool;
 use bilibi_module_registry::Services;
 use bilibi_people_connector_connector::{Connector, MANAGE, SERVICE};
 use bilibi_tenancy::{Authentication, Scope};
@@ -18,6 +19,7 @@ fn prove(condition: bool, label: &str) -> Result<()> {
     Ok(())
 }
 async fn mount(
+    db: &mut bilibi_database::Db,
     services: &Services,
     scope: &Scope,
     operation: &'static str,
@@ -29,6 +31,7 @@ async fn mount(
     Ok(page
         .0
         .mount(PageRequest {
+            db,
             operation,
             scope: Some(scope),
             path: &HashMap::new(),
@@ -40,12 +43,14 @@ async fn mount(
         .ok_or("live page missing")?)
 }
 async fn event(
+    db: &mut bilibi_database::Db,
     page: &mut dyn LiveState<Scope, Error>,
     scope: &Scope,
     payload: Value,
 ) -> Result<LiveBody> {
     Ok(page
         .update(LiveRequest {
+            db,
             scope,
             credential: "KU1 disposable proof",
             input: LiveInput::Event(&payload),
@@ -58,10 +63,19 @@ pub(super) async fn run(url: &str) -> Result<()> {
     bilibi_core::link();
     bilibi_domains::link();
     bilibi_extensions::link();
-    let db = pool(url)?;
+    let pool = pool(url)?;
+    let mut unit = pool.open();
+    let db = &mut unit;
     let modules = bilibi_module_registry::discover()?;
     let mut services = Services::default();
-    services.provide("bootstrap.database", Arc::new(db.clone()))?;
+    services.provide(
+        "bootstrap.independent",
+        std::sync::Arc::new(pool.independent()),
+    )?;
+    services.provide(
+        "bootstrap.background",
+        std::sync::Arc::new(pool.background()),
+    )?;
     services.provide("bootstrap.composition", Arc::new(bilibi_web::composition()))?;
     services.install(&modules)?;
     services
@@ -81,8 +95,8 @@ pub(super) async fn run(url: &str) -> Result<()> {
     // Explicit unavailable selections cannot become writes on a default company.
     for operation in ["connections", "files", "operations", "backups"] {
         for company in ["", "invalid", "100", "999999"] {
-            let mut page = mount(&services, &manager, operation, company).await?;
-            let result = event(page.as_mut(), &manager, json!({"type":"clear-flash"})).await?;
+            let mut page = mount(db, &services, &manager, operation, company).await?;
+            let result = event(db, page.as_mut(), &manager, json!({"type":"clear-flash"})).await?;
             prove(
                 result.query.get("company_id").is_some_and(String::is_empty)
                     && result.html.contains("value=\"\" selected")
@@ -92,6 +106,7 @@ pub(super) async fn run(url: &str) -> Result<()> {
             )?;
             let reloaded = page
                 .update(LiveRequest {
+                    db,
                     scope: &manager,
                     credential: "KU1 disposable proof",
                     input: LiveInput::Params(&result.query),
@@ -106,31 +121,39 @@ pub(super) async fn run(url: &str) -> Result<()> {
             )?;
         }
     }
-    let mut files = mount(&services, &manager, "files", "100").await?;
-    let before = connector.file_summary(&manager, 1).await?.records.len();
-    let result = event(files.as_mut(), &manager, json!({"type":"export"})).await?;
+    let mut files = mount(db, &services, &manager, "files", "100").await?;
+    let before = connector.file_summary(db, &manager, 1).await?.records.len();
+    let result = event(db, files.as_mut(), &manager, json!({"type":"export"})).await?;
     prove(
         result
             .html
             .contains("No company is available for file exchange.")
-            && connector.file_summary(&manager, 1).await?.records.len() == before,
+            && connector.file_summary(db, &manager, 1).await?.records.len() == before,
         "unavailable file company cannot export for the default company",
     )?;
-    let mut backups = mount(&services, &manager, "backups", "1").await?;
-    let initial = event(backups.as_mut(), &manager, json!({"type":"clear-flash"})).await?;
+    let mut backups = mount(db, &services, &manager, "backups", "1").await?;
+    let initial = event(
+        db,
+        backups.as_mut(),
+        &manager,
+        json!({"type":"clear-flash"}),
+    )
+    .await?;
     prove(
         initial.html.contains("data-id=\"1\""),
         "backup editors carry the selected company",
     )?;
-    let first = connector.backups().summary(&manager, 1).await?.policy;
-    let second = connector.backups().summary(&manager, 2).await?.policy;
+    let first = connector.backups().summary(db, &manager, 1).await?.policy;
+    let second = connector.backups().summary(db, &manager, 2).await?.policy;
     event(
+        db,
         backups.as_mut(),
         &manager,
         json!({"type":"select_company","company_id":"2"}),
     )
     .await?;
     let delayed = event(
+        db,
         backups.as_mut(),
         &manager,
         json!({"type":"save_policy","id":"1","field":"preview_minutes","value":"59"}),
@@ -141,7 +164,11 @@ pub(super) async fn run(url: &str) -> Result<()> {
         "delayed backup draft refuses after company switch",
     )?;
     for (company, before) in [(1, first), (2, second)] {
-        let after = connector.backups().summary(&manager, company).await?.policy;
+        let after = connector
+            .backups()
+            .summary(db, &manager, company)
+            .await?
+            .policy;
         prove(
             after.preview_minutes == before.preview_minutes
                 && after.retention_days == before.retention_days,
@@ -149,6 +176,7 @@ pub(super) async fn run(url: &str) -> Result<()> {
         )?;
     }
     event(
+        db,
         backups.as_mut(),
         &manager,
         json!({"type":"save_policy","id":"2","field":"preview_minutes","value":"59"}),
@@ -157,7 +185,7 @@ pub(super) async fn run(url: &str) -> Result<()> {
     prove(
         connector
             .backups()
-            .summary(&manager, 2)
+            .summary(db, &manager, 2)
             .await?
             .policy
             .preview_minutes
@@ -165,6 +193,7 @@ pub(super) async fn run(url: &str) -> Result<()> {
         "current-company backup inline edit still saves",
     )?;
     event(
+        db,
         backups.as_mut(),
         &manager,
         json!({"type":"save_policy","id":"2","field":"preview_minutes","value":"61"}),
@@ -173,7 +202,7 @@ pub(super) async fn run(url: &str) -> Result<()> {
     prove(
         connector
             .backups()
-            .summary(&manager, 2)
+            .summary(db, &manager, 2)
             .await?
             .policy
             .preview_minutes
@@ -182,7 +211,7 @@ pub(super) async fn run(url: &str) -> Result<()> {
     )?;
     connector
         .backups()
-        .configure(&manager, 2, second.into())
+        .configure(db, &manager, 2, second.into())
         .await?;
 
     // Events recheck a grant revoked after mount and stay live with a visible refusal.
@@ -208,13 +237,20 @@ pub(super) async fn run(url: &str) -> Result<()> {
             "management permission is required",
         ),
     ] {
-        let mut page = mount(&services, &manager, operation, "1").await?;
-        grants
-            .set_direct(&admin, 1, MANAGE, Some(bilibi_authz::grants::Direct::Deny))
-            .await?;
-        let result = event(page.as_mut(), &manager, payload).await;
+        let mut page = mount(db, &services, &manager, operation, "1").await?;
         grants
             .set_direct(
+                db,
+                &admin,
+                1,
+                MANAGE,
+                Some(bilibi_authz::grants::Direct::Deny),
+            )
+            .await?;
+        let result = event(db, page.as_mut(), &manager, payload).await;
+        grants
+            .set_direct(
+                db,
                 &admin,
                 1,
                 MANAGE,

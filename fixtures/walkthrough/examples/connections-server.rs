@@ -10,8 +10,10 @@ inventory::submit! {Contribution::new(PORTS,DIRECTORY_PORT,Provenance{module:"pe
 inventory::submit! {Contribution::new(ADAPTERS,NATIVE_PROVIDER_ID,Provenance{module:MODULE,source:file!(),line:line!()},&Adapter{provider_id:NATIVE_PROVIDER_ID,port:&ConnectionsDirectory})}
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let db = bilibi_database::pool(&std::env::var("DATABASE_URL")?)?;
-    let app = bilibi_web::App::new(db, &std::env::var("APP_ORIGIN")?)?;
+    let pool = bilibi_database_pool::pool(&std::env::var("DATABASE_URL")?)?;
+    let mut unit = pool.open();
+    let db = &mut unit;
+    let app = bilibi_web::App::new(&pool, &std::env::var("APP_ORIGIN")?)?;
     let listener = tokio::net::TcpListener::bind(std::env::var("BIND_ADDR")?).await?;
     axum::serve(listener, bilibi_web::staff_router(app)).await?;
     Ok(())

@@ -3,6 +3,7 @@ use crate::{
     authorize, connections, people, require_mapping, require_writable, retention::action,
     Connector, ConnectorError, Credential, Freshness, Result, Status,
 };
+use bilibi_database::Db;
 use bilibi_database::Error;
 use bilibi_settings::Target;
 use bilibi_tenancy::Scope;
@@ -85,13 +86,16 @@ fn timestamp(value: Option<String>) -> Option<Timestamp> {
 }
 impl Connector {
     /// Runs an operator check and records only codes, states and counts in audit.
-    pub async fn run_doctor(&self, scope: &Scope, company: i64) -> Result<DoctorReport> {
+    pub async fn run_doctor(
+        &self,
+        db: &mut Db,
+        scope: &Scope,
+        company: i64,
+    ) -> Result<DoctorReport> {
         use FindingState::{Error as Bad, Ok as Good, Warning};
-        let mut client = self.db.get().await.map_err(Error::from)?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         authorize(&**client, scope, company).await?;
-        let tx = self
-            .begin(&mut client, scope, "people-connector.doctor")
-            .await?;
+        let tx = self.begin(client, scope, "people-connector.doctor").await?;
         require_writable(&tx, scope, company).await?;
         let c = connections::find(tx.sql(), scope.tenant(), company, true).await?;
         let now = Timestamp::now();

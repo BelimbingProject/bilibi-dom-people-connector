@@ -11,6 +11,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
     branches:
       - main
@@ -132,9 +133,8 @@ jobs:
 
   # The connector reads People through the `people/workforce.directory` port
   # and composes without it; this second job proves the composition with
-  # People mounted beside it, as an adopter runs the two together. People is
-  # taken at `main` (docs/domain-ci/README.md, "People connector": the
-  # connector's second topology), never pinned here.
+  # People mounted beside it, as an adopter runs the two together. A pull
+  # request can select an official People companion branch. Other runs use main.
   with_people:
     name: Mounted in Bilibi with People
     runs-on: ubuntu-latest
@@ -145,7 +145,6 @@ jobs:
       DOMAIN_CI_BUILD: ${{ github.event_name == 'pull_request' && 'check' || 'release' }}
       # The People Domain this topology mounts beside the connector.
       PEOPLE_REPOSITORY: BelimbingProject/bilibi-dom-people
-      PEOPLE_REF: main
 
     services:
       postgres:
@@ -192,8 +191,10 @@ jobs:
 
       # A real nested checkout at the People container's mount folder, so the
       # composed workspace holds both Domains (apps/domains/AGENTS.md).
-      - name: Mount People at main beside the connector
-        run: git clone --depth 1 --branch "$PEOPLE_REF" "https://github.com/$PEOPLE_REPOSITORY.git" apps/domains/people
+      - name: Mount People beside the connector
+        run: |
+          ref=$(python3 scripts/compatibility.py companion-ref domains people)
+          git clone --depth 1 --branch "${ref#refs/heads/}" "https://github.com/$PEOPLE_REPOSITORY.git" apps/domains/people
 
       - uses: dtolnay/rust-toolchain@stable
         with:

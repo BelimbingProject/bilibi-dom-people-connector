@@ -51,7 +51,6 @@ inventory::submit! {Contribution::new(PAGE_WRITES,PAGE_SERVICE,provenance!(),&Pa
 #[derive(Clone)]
 struct Pages {
     connector: Arc<Connector>,
-    db: Db,
     display: Arc<DisplayPolicy>,
     locales: Arc<bilibi_locale::Locales>,
 }
@@ -59,7 +58,6 @@ impl Pages {
     fn new(services: &Services) -> bilibi_module_registry::Result<Self> {
         Ok(Self {
             connector: services.get(crate::SERVICE)?,
-            db: services.get::<Db>("base/database.pool")?.as_ref().clone(),
             display: services.get("base/datetime.display")?,
             locales: services.get("base/locale.locales")?,
         })
@@ -79,7 +77,12 @@ struct State {
     display: DisplayContext,
 }
 impl State {
-    async fn new(pages: Pages, scope: &Scope, query: &HashMap<String, String>) -> Result<Self> {
+    async fn new(
+        db: &bilibi_database::Db,
+        pages: Pages,
+        scope: &Scope,
+        query: &HashMap<String, String>,
+    ) -> Result<Self> {
         let columns = ListColumns::mount(
             "people-files-history",
             vec![
@@ -108,11 +111,16 @@ impl State {
             private_settings: false,
             display: DisplayContext::anonymous(),
         };
-        state.select(scope, query).await?;
+        state.select(db, scope, query).await?;
         Ok(state)
     }
-    async fn select(&mut self, scope: &Scope, query: &HashMap<String, String>) -> Result<()> {
-        let client = self.pages.db.get().await.map_err(Error::from)?;
+    async fn select(
+        &mut self,
+        db: &Db,
+        scope: &Scope,
+        query: &HashMap<String, String>,
+    ) -> Result<()> {
+        let client = db.get().await.map_err(Error::from)?;
         self.companies = bilibi_company::Directory
             .reachable(&**client, scope)
             .await?;
@@ -149,20 +157,29 @@ impl State {
             .await?;
         self.pending_purge = false;
         self.uploads = Uploads::new([UploadSpec::new("directory", 10_485_760).accept([".json"])]);
-        drop(client);
-        self.refresh(scope).await;
+        self.refresh(db, scope).await;
         Ok(())
     }
-    async fn refresh(&mut self, scope: &Scope) {
+    async fn refresh(&mut self, db: &bilibi_database::Db, scope: &Scope) {
         self.summary = match self.company {
-            Some(company) => self.pages.connector.file_summary(scope, company).await.ok(),
+            Some(company) => self
+                .pages
+                .connector
+                .file_summary(db, scope, company)
+                .await
+                .ok(),
             None => None,
         };
     }
     fn outcome<T>(&mut self, result: crate::Result<T>, message: &str) {
         self.flash=Some(match result{Ok(_)=>(message.to_owned(),StatusKind::Success),Err(_)=>("File exchange refused. Check the connection, file policy and private storage settings.".into(),StatusKind::Error)});
     }
-    async fn event(&mut self, scope: &Scope, payload: &serde_json::Value) -> Result<()> {
+    async fn event(
+        &mut self,
+        db: &mut Db,
+        scope: &Scope,
+        payload: &serde_json::Value,
+    ) -> Result<()> {
         let event = payload["type"].as_str().unwrap_or("");
         if event == "clear-flash" {
             self.flash = None;
@@ -178,7 +195,7 @@ impl State {
         if event == "select_company" {
             let values = params::string_values_checked(payload, params::FIELD_LIMIT)
                 .map_err(bilibi_database::Error::refused)?;
-            self.select(scope, &values).await?;
+            self.select(db, scope, &values).await?;
             return Ok(());
         }
         if event == "validate" || event == "cancel_purge" {
@@ -196,7 +213,7 @@ impl State {
         };
         // Recheck every write-shaped event, including opening the confirmation.
         {
-            let client = self.pages.db.get().await.map_err(Error::from)?;
+            let client = db.get().await.map_err(Error::from)?;
             if crate::authorize(&**client, scope, company).await.is_err() {
                 self.pending_purge = false;
                 self.flash=Some(("You cannot change connections for this company. Ask an administrator for access.".into(),StatusKind::Error));
@@ -234,7 +251,7 @@ impl State {
                     Ok(policy) => {
                         self.pages
                             .connector
-                            .put_file_policy(scope, company, policy)
+                            .put_file_policy(db, scope, company, policy)
                             .await
                     }
                     Err(error) => Err(error),
@@ -247,7 +264,7 @@ impl State {
                     [file] => {
                         self.pages
                             .connector
-                            .import_file(scope, company, &file.bytes)
+                            .import_file(db, scope, company, &file.bytes)
                             .await
                     }
                     _ => Err(crate::ConnectorError::MissingFile),
@@ -255,7 +272,7 @@ impl State {
                 self.file_outcome(result, "Directory file imported for review.");
             }
             "export" => {
-                let result = self.pages.connector.export_file(scope, company).await;
+                let result = self.pages.connector.export_file(db, scope, company).await;
                 self.file_outcome(
                     result,
                     "Directory file exported. Download it from the exchange history.",
@@ -267,7 +284,7 @@ impl State {
                 let result = self
                     .pages
                     .connector
-                    .purge_expired_files(scope, company)
+                    .purge_expired_files(db, scope, company)
                     .await
                     .and_then(|r| {
                         if r.failed.is_empty() {
@@ -280,7 +297,7 @@ impl State {
             }
             _ => {}
         }
-        self.refresh(scope).await;
+        self.refresh(db, scope).await;
         Ok(())
     }
     fn file_outcome(&mut self, result: crate::Result<crate::FileExchange>, message: &str) {
@@ -547,6 +564,7 @@ impl Page<Scope, Error> for Pages {
     fn render<'a>(&'a self, request: PageRequest<'a, Scope>) -> PageFuture<'a, Error> {
         Box::pin(async move {
             let state = State::new(
+                request.db,
                 self.clone(),
                 request.scope.ok_or(Error::Unauthorized)?,
                 request.query,
@@ -563,6 +581,7 @@ impl Page<Scope, Error> for Pages {
         Box::pin(async move {
             Ok(Some(Box::new(
                 State::new(
+                    request.db,
                     self.clone(),
                     request.scope.ok_or(Error::Unauthorized)?,
                     request.query,
@@ -579,9 +598,9 @@ impl LiveState<Scope, Error> for State {
     fn update<'a>(&'a mut self, request: LiveRequest<'a, Scope>) -> LiveFuture<'a, Error> {
         Box::pin(async move {
             match request.input {
-                LiveInput::Event(payload) => self.event(request.scope, payload).await?,
-                LiveInput::Params(query) => self.select(request.scope, query).await?,
-                LiveInput::Refresh => self.refresh(request.scope).await,
+                LiveInput::Event(payload) => self.event(request.db, request.scope, payload).await?,
+                LiveInput::Params(query) => self.select(request.db, request.scope, query).await?,
+                LiveInput::Refresh => self.refresh(request.db, request.scope).await,
             }
             Ok(LiveBody {
                 html: self.render()?,
@@ -599,7 +618,7 @@ impl Download<Scope, Error> for Pages {
             let id = request.path.get("id").ok_or(Error::NotFound)?;
             let document = self
                 .connector
-                .download_file(request.scope, company, id)
+                .download_file(request.db, request.scope, company, id)
                 .await
                 .map_err(|_| Error::NotFound)?;
             Ok(FileBody::attachment(

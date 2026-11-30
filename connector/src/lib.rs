@@ -330,7 +330,6 @@ impl Status {
 
 /// The facade, resolved from the registry as [`SERVICE`].
 pub struct Connector {
-    db: Db,
     mutations: Arc<MutationBoundary>,
     settings: Arc<Settings>,
     ports: Arc<Ports>,
@@ -352,7 +351,6 @@ impl Connector {
         ports: Arc<Ports>,
     ) -> bilibi_module_registry::Result<Self> {
         Ok(Self {
-            db: services.get::<Db>("base/database.pool")?.as_ref().clone(),
             mutations: services.get("base/database.mutations")?,
             settings: services.get("base/settings.store")?,
             ports,
@@ -379,8 +377,8 @@ impl Connector {
     /// The company's connection state (Bilimbi `status/2`). Needs only the
     /// scope. Stale or unavailable workforce identity, and a stored mapping
     /// that no longer matches Workforce, are refused.
-    pub async fn status(&self, scope: &Scope, platform_company_id: i64) -> Result<Status> {
-        let client = self.db.get().await.map_err(Error::from)?;
+    pub async fn status(&self, db: &Db, scope: &Scope, platform_company_id: i64) -> Result<Status> {
+        let client = db.get().await.map_err(Error::from)?;
         self.status_on(&client, scope, platform_company_id).await
     }
 
@@ -391,15 +389,16 @@ impl Connector {
     /// disables the connection.
     pub async fn configure_connection(
         &self,
+        db: &mut Db,
         scope: &Scope,
         platform_company_id: i64,
         provider_id: &str,
     ) -> Result<Status> {
-        let mut client = self.db.get().await.map_err(Error::from)?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         let company_id = authorize(&**client, scope, platform_company_id).await?;
         let provider = self.registry.fetch(provider_id)?.clone();
         let mut tx = self
-            .begin(&mut client, scope, "people-connector.configure_connection")
+            .begin(client, scope, "people-connector.configure_connection")
             .await?;
         require_writable(&tx, scope, company_id).await?;
         let current =
@@ -442,7 +441,7 @@ impl Connector {
             }
         }
         tx.commit().await?;
-        self.status(scope, company_id).await
+        self.status(db, scope, company_id).await
     }
 
     /// Stores a secret for a connection whose provider declares one (Bilimbi
@@ -450,14 +449,15 @@ impl Connector {
     /// never shown back.
     pub async fn put_credential(
         &self,
+        db: &mut Db,
         scope: &Scope,
         platform_company_id: i64,
         secret: &str,
     ) -> Result<()> {
-        let mut client = self.db.get().await.map_err(Error::from)?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         let company_id = authorize(&**client, scope, platform_company_id).await?;
         let mut tx = self
-            .begin(&mut client, scope, "people-connector.put_credential")
+            .begin(client, scope, "people-connector.put_credential")
             .await?;
         require_writable(&tx, scope, company_id).await?;
         let (connection, provider) = self
@@ -488,11 +488,16 @@ impl Connector {
 
     /// Clears the stored secret and disables a connection that needs one
     /// (Bilimbi `clear_credential/3`).
-    pub async fn clear_credential(&self, scope: &Scope, platform_company_id: i64) -> Result<()> {
-        let mut client = self.db.get().await.map_err(Error::from)?;
+    pub async fn clear_credential(
+        &self,
+        db: &mut Db,
+        scope: &Scope,
+        platform_company_id: i64,
+    ) -> Result<()> {
+        let client = db.get_mut().await.map_err(Error::from)?;
         let company_id = authorize(&**client, scope, platform_company_id).await?;
         let mut tx = self
-            .begin(&mut client, scope, "people-connector.clear_credential")
+            .begin(client, scope, "people-connector.clear_credential")
             .await?;
         require_writable(&tx, scope, company_id).await?;
         let (connection, provider) = self
@@ -514,14 +519,15 @@ impl Connector {
     /// provider declares one, a stored credential.
     pub async fn set_enabled(
         &self,
+        db: &mut Db,
         scope: &Scope,
         platform_company_id: i64,
         enabled: bool,
     ) -> Result<Status> {
-        let mut client = self.db.get().await.map_err(Error::from)?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         let company_id = authorize(&**client, scope, platform_company_id).await?;
         let mut tx = self
-            .begin(&mut client, scope, "people-connector.set_enabled")
+            .begin(client, scope, "people-connector.set_enabled")
             .await?;
         require_writable(&tx, scope, company_id).await?;
         let current =
@@ -540,16 +546,21 @@ impl Connector {
             connections::set_enabled(&mut tx, connection, enabled).await?;
         }
         tx.commit().await?;
-        self.status(scope, company_id).await
+        self.status(db, scope, company_id).await
     }
 
     /// Removes the company's connection and its stored credential (Bilimbi
     /// `remove_connection/2`); a company without one is `Disconnected`.
-    pub async fn remove_connection(&self, scope: &Scope, platform_company_id: i64) -> Result<()> {
-        let mut client = self.db.get().await.map_err(Error::from)?;
+    pub async fn remove_connection(
+        &self,
+        db: &mut Db,
+        scope: &Scope,
+        platform_company_id: i64,
+    ) -> Result<()> {
+        let client = db.get_mut().await.map_err(Error::from)?;
         let company_id = authorize(&**client, scope, platform_company_id).await?;
         let mut tx = self
-            .begin(&mut client, scope, "people-connector.remove_connection")
+            .begin(client, scope, "people-connector.remove_connection")
             .await?;
         require_writable(&tx, scope, company_id).await?;
         let connection = connections::find(tx.sql(), scope.tenant(), company_id, true)
