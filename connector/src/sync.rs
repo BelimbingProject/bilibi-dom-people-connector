@@ -303,7 +303,7 @@ impl Connector {
         company: i64,
     ) -> Result<ReadResult<Vec<WorkforceRecord>>> {
         let client = db.get().await.map_err(Error::from)?;
-        let status = self.status_on(&client, scope, company).await?;
+        let status = self.status_on(client, scope, company).await?;
         let c =
             connections::find(&**client, scope.tenant(), status.platform_company_id, false).await?;
         let cp = match &c {
@@ -338,7 +338,7 @@ impl Connector {
     }
     pub async fn sync_summary(&self, db: &Db, scope: &Scope, company: i64) -> Result<SyncSummary> {
         let client = db.get().await.map_err(Error::from)?;
-        let status = self.status_on(&client, scope, company).await?;
+        let status = self.status_on(client, scope, company).await?;
         let policy = self
             .sync_policy(&**client, scope, status.platform_company_id)
             .await?;

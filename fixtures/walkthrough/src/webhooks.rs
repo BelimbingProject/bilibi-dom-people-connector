@@ -540,7 +540,7 @@ pub async fn run(url: &str) -> Outcome {
         "first signed directory notification is received",
     )?;
     expect(
-        counts(&db).await? == (1, 1),
+        counts(db).await? == (1, 1),
         "first receipt atomically stores one nonce and delivery",
     )?;
     expect(
@@ -549,14 +549,14 @@ pub async fn run(url: &str) -> Outcome {
     )?;
     let retry = request.retry(&secret);
     expect(
-        retry.accepted(db, &handler).await && counts(&db).await? == (2, 1),
+        retry.accepted(db, &handler).await && counts(db).await? == (2, 1),
         "new nonce and identical delivery bytes acknowledge a duplicate",
     )?;
     let mut conflict = request.retry(&secret);
     conflict.body = b"{ \"event\": \"directory.changed\" }".to_vec();
     conflict.sign(&secret);
     expect(
-        !conflict.accepted(db, &handler).await && counts(&db).await? == (2, 1),
+        !conflict.accepted(db, &handler).await && counts(db).await? == (2, 1),
         "different raw whitespace for a delivery refuses without consuming its nonce",
     )?;
     conflict.body = BODY.to_vec();
@@ -577,7 +577,7 @@ pub async fn run(url: &str) -> Outcome {
         boundary_keys.accepted(db, &handler).await,
         "one-character and 100-character keys accept every permitted punctuation",
     )?;
-    let baseline = counts(&db).await?;
+    let baseline = counts(db).await?;
     for index in 0..6 {
         let mut missing = Request::new(&secret);
         missing.headers.remove(index);
@@ -715,7 +715,7 @@ pub async fn run(url: &str) -> Outcome {
         )?;
     }
     expect(
-        counts(&db).await? == baseline,
+        counts(db).await? == baseline,
         "refused requests leave no nonce or delivery rows",
     )?;
     expect(
@@ -802,7 +802,7 @@ pub async fn run(url: &str) -> Outcome {
     )?;
     let parallel = Request::new(&secret);
     let retry = parallel.retry(&secret);
-    let before = counts(&db).await?;
+    let before = counts(db).await?;
     let first_handler = WebhookService(handler.0.clone());
     let second_handler = WebhookService(handler.0.clone());
     let (a, b) = bilibi_walkthrough_fixture::race(
@@ -812,16 +812,16 @@ pub async fn run(url: &str) -> Outcome {
     )
     .await?;
     expect(
-        a && b && counts(&db).await? == (before.0 + 2, before.1 + 1),
+        a && b && counts(db).await? == (before.0 + 2, before.1 + 1),
         "concurrent delivery retries store one receipt and two nonces",
     )?;
 
     // Simulate a scoped action failure after receipt SQL and mutation capture.
     let rollback = Request::new(&secret);
-    let before = counts(&db).await?;
+    let before = counts(db).await?;
     client.batch_execute("CREATE FUNCTION kc3_refuse_action() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.event='people-connector.webhook' THEN RAISE EXCEPTION 'receipt audit unavailable'; END IF; RETURN NEW; END $$; CREATE TRIGGER kc3_refuse_action BEFORE INSERT ON base_audit_actions FOR EACH ROW EXECUTE FUNCTION kc3_refuse_action()").await?;
     expect(
-        !rollback.accepted(db, &handler).await && counts(&db).await? == before,
+        !rollback.accepted(db, &handler).await && counts(db).await? == before,
         "audit failure rolls back the nonce and receipt",
     )?;
     client.batch_execute("DROP TRIGGER kc3_refuse_action ON base_audit_actions; DROP FUNCTION kc3_refuse_action()").await?;
@@ -954,7 +954,7 @@ pub async fn run(url: &str) -> Outcome {
     )?;
     connector.remove_connection(db, &manager, 1).await?;
     expect(
-        counts(&db).await? == (0, 0),
+        counts(db).await? == (0, 0),
         "removing a connection captures and clears all replay history",
     )?;
     connector
@@ -1007,16 +1007,16 @@ pub async fn run(url: &str) -> Outcome {
             "running host refuses different bytes for a delivery key",
         )?;
         let after_commit = Request::new(&secret);
-        let before = counts(&db).await?;
+        let before = counts(db).await?;
         client.batch_execute("CREATE FUNCTION kc3_refuse_host_action() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.event='webhook.delivery' THEN RAISE EXCEPTION 'host audit unavailable'; END IF; RETURN NEW; END $$; CREATE TRIGGER kc3_refuse_host_action BEFORE INSERT ON base_audit_actions FOR EACH ROW EXECUTE FUNCTION kc3_refuse_host_action()").await?;
         expect(
-            after_commit.http(port)? == 403 && counts(&db).await? == (before.0 + 1, before.1 + 1),
+            after_commit.http(port)? == 403 && counts(db).await? == (before.0 + 1, before.1 + 1),
             "host audit failure refuses HTTP after the module receipt commits",
         )?;
         client.batch_execute("DROP TRIGGER kc3_refuse_host_action ON base_audit_actions; DROP FUNCTION kc3_refuse_host_action()").await?;
         expect(
             after_commit.retry(&secret).http(port)? == 202
-                && counts(&db).await? == (before.0 + 2, before.1 + 1),
+                && counts(db).await? == (before.0 + 2, before.1 + 1),
             "a fresh-nonce retry deduplicates work committed before host audit failed",
         )?;
     }

@@ -11,8 +11,6 @@ inventory::submit! {Module{id:"people/workforce",layer:Layer::Domains,dependenci
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pool = bilibi_database_pool::pool(&std::env::var("DATABASE_URL")?)?;
-    let mut unit = pool.open();
-    let db = &mut unit;
     let origin = std::env::var("APP_ORIGIN")?;
     let app = bilibi_web::App::new(&pool, &origin)?;
     let listener = tokio::net::TcpListener::bind(std::env::var("BIND_ADDR")?).await?;

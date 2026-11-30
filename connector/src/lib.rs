@@ -379,7 +379,7 @@ impl Connector {
     /// that no longer matches Workforce, are refused.
     pub async fn status(&self, db: &Db, scope: &Scope, platform_company_id: i64) -> Result<Status> {
         let client = db.get().await.map_err(Error::from)?;
-        self.status_on(&client, scope, platform_company_id).await
+        self.status_on(client, scope, platform_company_id).await
     }
 
     /// Chooses the company's provider and records the current platform and

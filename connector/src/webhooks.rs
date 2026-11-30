@@ -49,7 +49,7 @@ impl Connector {
         platform_company_id: i64,
     ) -> Result<WebhookSummary> {
         let client = db.get().await.map_err(Error::from)?;
-        self.status_on(&client, scope, platform_company_id).await?;
+        self.status_on(client, scope, platform_company_id).await?;
         let connection =
             connections::find(&**client, scope.tenant(), platform_company_id, false).await?;
         self.webhook_summary_on(&**client, connection.as_ref())

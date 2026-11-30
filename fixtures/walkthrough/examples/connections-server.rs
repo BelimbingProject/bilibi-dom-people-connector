@@ -11,8 +11,6 @@ inventory::submit! {Contribution::new(ADAPTERS,NATIVE_PROVIDER_ID,Provenance{mod
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pool = bilibi_database_pool::pool(&std::env::var("DATABASE_URL")?)?;
-    let mut unit = pool.open();
-    let db = &mut unit;
     let app = bilibi_web::App::new(&pool, &std::env::var("APP_ORIGIN")?)?;
     let listener = tokio::net::TcpListener::bind(std::env::var("BIND_ADDR")?).await?;
     axum::serve(listener, bilibi_web::staff_router(app)).await?;
