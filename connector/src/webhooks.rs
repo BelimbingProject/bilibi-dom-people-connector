@@ -253,6 +253,7 @@ impl WebhookHandler for Connector {
                 agent_self_report: None,
                 client_identity: None,
                 agent_connection: None,
+                actor_tenant: None,
             };
             let mut tx = self
                 .mutations
