@@ -91,8 +91,13 @@ fn require(ok: bool, message: &str) -> Result<()> {
 fn wire(records: Value) -> Value {
     json!({"format":"people-directory-v1","tenant_id":1,"platform_company_id":1,"workforce_source_id":"people/native","workforce_company_id":1001,"records":records})
 }
-async fn import(c: &Connector, s: &Scope, file: &Value) -> Result<FileExchange> {
-    Ok(c.import_file(s, 1, &serde_json::to_vec(file)?).await?)
+async fn import(
+    db: &mut bilibi_database::Db,
+    c: &Connector,
+    s: &Scope,
+    file: &Value,
+) -> Result<FileExchange> {
+    Ok(c.import_file(db, s, 1, &serde_json::to_vec(file)?).await?)
 }
 /// Run only against the task's disposable database and private evidence directory.
 pub async fn file_walkthrough() -> Result<()> {
@@ -102,19 +107,28 @@ pub async fn file_walkthrough() -> Result<()> {
     bilibi_core::link();
     bilibi_domains::link();
     bilibi_extensions::link();
-    let db = bilibi_database::pool(&url)?;
+    let pool = bilibi_database_pool::pool(&url)?;
+    let mut unit = pool.open();
+    let db = &mut unit;
     let modules = bilibi_module_registry::discover()?;
-    bilibi_database::migrate(&db, &modules).await?;
-    bilibi_walkthrough_fixture::install(&db).await?;
+    bilibi_database::migrate(db, &modules).await?;
+    bilibi_walkthrough_fixture::install(db).await?;
     let mut services = Services::default();
-    services.provide("bootstrap.database", Arc::new(db.clone()))?;
+    services.provide(
+        "bootstrap.independent",
+        std::sync::Arc::new(pool.independent()),
+    )?;
+    services.provide(
+        "bootstrap.background",
+        std::sync::Arc::new(pool.background()),
+    )?;
     services.provide("bootstrap.composition", Arc::new(bilibi_web::composition()))?;
     services.install(&modules)?;
     services
         .get::<bilibi_base::step_up::StepUp>(bilibi_base::step_up::SERVICE)?
         .set_enforced(false);
     let auth = services.get::<Authentication>("base/tenancy.authentication")?;
-    let mut client = db.get().await?;
+    let mut client = bilibi_walkthrough_fixture::checking().await?;
     let admin = auth
         .authenticate(&**client, 1, 4, "files-fixture".into())
         .await?;
@@ -125,10 +139,11 @@ pub async fn file_walkthrough() -> Result<()> {
         .authenticate(&**client, 1, 2, "files-fixture".into())
         .await?;
     let grants = services.get::<Grants>("base/authz.grants")?;
-    grants.reconcile().await?;
+    grants.reconcile(db).await?;
     for key in [VIEW, MANAGE] {
         grants
             .set_direct(
+                db,
                 &admin,
                 1,
                 key,
@@ -207,9 +222,9 @@ pub async fn file_walkthrough() -> Result<()> {
         ports,
     )?;
     connector
-        .configure_connection(&manager, 1, NATIVE_PROVIDER_ID)
+        .configure_connection(db, &manager, 1, NATIVE_PROVIDER_ID)
         .await?;
-    connector.set_enabled(&manager, 1, true).await?;
+    connector.set_enabled(db, &manager, 1, true).await?;
     let policy = FilePolicy {
         enabled: true,
         json_enabled: true,
@@ -219,22 +234,22 @@ pub async fn file_walkthrough() -> Result<()> {
     };
     require(
         matches!(
-            connector.put_file_policy(&viewer, 1, policy).await,
+            connector.put_file_policy(db, &viewer, 1, policy).await,
             Err(ConnectorError::Unauthorized)
         ),
         "viewer cannot configure file exchange",
     )?;
-    connector.put_file_policy(&manager, 1, policy).await?;
+    connector.put_file_policy(db, &manager, 1, policy).await?;
     require(
-        connector.export_file(&manager, 1).await.is_err(),
+        connector.export_file(db, &manager, 1).await.is_err(),
         "export requires current directory",
     )?;
     connector
-        .synchronise(&manager, 1, "files-bootstrap", SyncOptions::default())
+        .synchronise(db, &manager, 1, "files-bootstrap", SyncOptions::default())
         .await?;
-    let exported = connector.export_file(&manager, 1).await?;
+    let exported = connector.export_file(db, &manager, 1).await?;
     let bytes = connector
-        .download_file(&manager, 1, &exported.receipt.id)
+        .download_file(db, &manager, 1, &exported.receipt.id)
         .await?
         .bytes;
     std::fs::write(format!("{root}/../directory-v2.json"), &bytes)?;
@@ -246,9 +261,9 @@ pub async fn file_walkthrough() -> Result<()> {
     )?;
     // Fixture-only projection shape switch proves the immutable v1 export branch.
     client.execute("UPDATE people_connector_workforce_records SET active=false WHERE tenant_id=1 AND kind='position'", &[]).await?;
-    let v1_export = connector.export_file(&manager, 1).await?;
+    let v1_export = connector.export_file(db, &manager, 1).await?;
     let v1_bytes = connector
-        .download_file(&manager, 1, &v1_export.receipt.id)
+        .download_file(db, &manager, 1, &v1_export.receipt.id)
         .await?
         .bytes;
     let v1_file: Value = serde_json::from_slice(&v1_bytes)?;
@@ -262,18 +277,21 @@ pub async fn file_walkthrough() -> Result<()> {
         "export without positions chooses v1 and omits every organisation field",
     )?;
     client.execute("UPDATE people_connector_workforce_records SET active=true WHERE tenant_id=1 AND kind='position'", &[]).await?;
-    let replay = connector.export_file(&manager, 1).await?;
+    let replay = connector.export_file(db, &manager, 1).await?;
     require(
         replay.replayed && replay.receipt.id == exported.receipt.id,
         "identical export replays receipt without another artifact",
     )?;
-    let imported = connector.import_file(&manager, 1, &bytes).await?;
+    let imported = connector.import_file(db, &manager, 1, &bytes).await?;
     require(
         imported.receipt.id != exported.receipt.id,
         "same bytes in another direction get a separate receipt",
     )?;
     require(
-        connector.import_file(&manager, 1, &bytes).await?.replayed,
+        connector
+            .import_file(db, &manager, 1, &bytes)
+            .await?
+            .replayed,
         "identical import replays",
     )?;
     // Bilimbi v2 permits omitted nullable organisation fields and defaults assignments to [].
@@ -288,7 +306,7 @@ pub async fn file_walkthrough() -> Result<()> {
         position.as_object_mut().unwrap().remove(key);
     }
     require(
-        !import(&connector, &manager, &optional).await?.replayed,
+        !import(db, &connector, &manager, &optional).await?.replayed,
         "v2 position accepts omitted parent, version and assignments",
     )?;
     for key in ["vacant", "assignments_incomplete"] {
@@ -303,7 +321,7 @@ pub async fn file_walkthrough() -> Result<()> {
             .unwrap()
             .remove(key);
         require(
-            import(&connector, &manager, &invalid).await.is_err(),
+            import(db, &connector, &manager, &invalid).await.is_err(),
             &format!("v2 position still requires boolean {key}"),
         )?;
     }
@@ -324,7 +342,10 @@ pub async fn file_walkthrough() -> Result<()> {
             .iter_mut()
             .find(|r| r["kind"] == "position")
             .unwrap()["assignments"] = json!([assignment]);
-        require(import(&connector, &manager, &invalid).await.is_err(), label)?;
+        require(
+            import(db, &connector, &manager, &invalid).await.is_err(),
+            label,
+        )?;
     }
     let mut invalid = optional.clone();
     invalid["records"]
@@ -334,19 +355,19 @@ pub async fn file_walkthrough() -> Result<()> {
         .find(|r| r["kind"] == "position")
         .unwrap()["version"] = json!(0);
     require(
-        import(&connector, &manager, &invalid).await.is_err(),
+        import(db, &connector, &manager, &invalid).await.is_err(),
         "v2 position refuses a nonpositive version",
     )?;
     let cp_before = connector
-        .sync_summary(&manager, 1)
+        .sync_summary(db, &manager, 1)
         .await?
         .checkpoint_version;
     let empty = wire(json!([]));
-    let v1 = import(&connector, &manager, &empty).await?;
+    let v1 = import(db, &connector, &manager, &empty).await?;
     require(
         !v1.replayed
             && connector
-                .sync_summary(&manager, 1)
+                .sync_summary(db, &manager, 1)
                 .await?
                 .checkpoint_version
                 == cp_before,
@@ -355,38 +376,38 @@ pub async fn file_walkthrough() -> Result<()> {
     let mut invalid = empty.clone();
     invalid["extra"] = json!(true);
     require(
-        import(&connector, &manager, &invalid).await.is_err(),
+        import(db, &connector, &manager, &invalid).await.is_err(),
         "extra envelope field refused",
     )?;
     invalid = empty.clone();
     invalid["workforce_company_id"] = json!(1);
     require(
-        import(&connector, &manager, &invalid).await.is_err(),
+        import(db, &connector, &manager, &invalid).await.is_err(),
         "platform and workforce company identities cannot be substituted",
     )?;
     invalid = file.clone();
     invalid["format"] = json!("people-directory-v1");
     require(
-        import(&connector, &manager, &invalid).await.is_err(),
+        import(db, &connector, &manager, &invalid).await.is_err(),
         "v1 positions refused",
     )?;
     invalid = file.clone();
     invalid["records"][0]["extra"] = json!(true);
     require(
-        import(&connector, &manager, &invalid).await.is_err(),
+        import(db, &connector, &manager, &invalid).await.is_err(),
         "extra record field refused",
     )?;
     invalid = file.clone();
     let duplicate = invalid["records"][0].clone();
     invalid["records"].as_array_mut().unwrap().push(duplicate);
     require(
-        import(&connector, &manager, &invalid).await.is_err(),
+        import(db, &connector, &manager, &invalid).await.is_err(),
         "duplicate kind and stable ID refused",
     )?;
     invalid = file.clone();
     invalid["records"][0]["active"] = json!("true");
     require(
-        import(&connector, &manager, &invalid).await.is_err(),
+        import(db, &connector, &manager, &invalid).await.is_err(),
         "record field type refused",
     )?;
     let duplicate = String::from_utf8(bytes.clone())?.replacen(
@@ -396,27 +417,28 @@ pub async fn file_walkthrough() -> Result<()> {
     );
     require(
         connector
-            .import_file(&manager, 1, duplicate.as_bytes())
+            .import_file(db, &manager, 1, duplicate.as_bytes())
             .await
             .is_err(),
         "duplicate JSON object keys refused",
     )?;
     require(
         connector
-            .download_file(&viewer, 1, &imported.receipt.id)
+            .download_file(db, &viewer, 1, &imported.receipt.id)
             .await
             .is_err(),
         "read rechecks manager capability",
     )?;
     require(
         connector
-            .download_file(&manager, 2, &imported.receipt.id)
+            .download_file(db, &manager, 2, &imported.receipt.id)
             .await
             .is_err(),
         "cross-company download refused",
     )?;
     connector
         .put_file_policy(
+            db,
             &manager,
             1,
             FilePolicy {
@@ -426,12 +448,16 @@ pub async fn file_walkthrough() -> Result<()> {
         )
         .await?;
     require(
-        connector.import_file(&manager, 1, &bytes).await.is_err(),
+        connector
+            .import_file(db, &manager, 1, &bytes)
+            .await
+            .is_err(),
         "byte policy enforced before storage",
     )?;
-    connector.put_file_policy(&manager, 1, policy).await?;
+    connector.put_file_policy(db, &manager, 1, policy).await?;
     connector
         .put_file_policy(
+            db,
             &manager,
             1,
             FilePolicy {
@@ -441,14 +467,14 @@ pub async fn file_walkthrough() -> Result<()> {
         )
         .await?;
     require(
-        connector.export_file(&manager, 1).await.is_err(),
+        connector.export_file(db, &manager, 1).await.is_err(),
         "record policy bounds export",
     )?;
-    connector.put_file_policy(&manager, 1, policy).await?;
+    connector.put_file_policy(db, &manager, 1, policy).await?;
     client.execute("UPDATE people_connector_sync_checkpoints SET as_of_at=clock_timestamp()-interval '2 days' WHERE tenant_id=1",&[]).await?;
     require(
         matches!(
-            connector.export_file(&manager, 1).await,
+            connector.export_file(db, &manager, 1).await,
             Err(ConnectorError::DirectoryUnavailable)
         ),
         "stale directory cannot export",
@@ -457,17 +483,21 @@ pub async fn file_walkthrough() -> Result<()> {
     invalid = file.clone();
     invalid["format"] = json!("unsupported-directory-format");
     require(
-        import(&connector, &manager, &invalid).await.is_err(),
+        import(db, &connector, &manager, &invalid).await.is_err(),
         "unsupported format refused",
     )?;
     let mut trailing = bytes.clone();
     trailing.extend_from_slice(b"{}");
     require(
-        connector.import_file(&manager, 1, &trailing).await.is_err(),
+        connector
+            .import_file(db, &manager, 1, &trailing)
+            .await
+            .is_err(),
         "trailing JSON refused",
     )?;
     connector
         .put_file_policy(
+            db,
             &manager,
             1,
             FilePolicy {
@@ -478,12 +508,12 @@ pub async fn file_walkthrough() -> Result<()> {
         .await?;
     require(
         matches!(
-            connector.import_file(&manager, 1, &bytes).await,
+            connector.import_file(db, &manager, 1, &bytes).await,
             Err(ConnectorError::FileExchangeDisabled)
         ),
         "disabled directory format refuses imports",
     )?;
-    connector.put_file_policy(&manager, 1, policy).await?;
+    connector.put_file_policy(db, &manager, 1, policy).await?;
     let mut storage_bytes = serde_json::to_vec(&empty)?;
     storage_bytes.extend_from_slice(b"\n\n");
     let mut tx = boundary
@@ -504,13 +534,13 @@ pub async fn file_walkthrough() -> Result<()> {
     tx.commit().await?;
     require(
         connector
-            .import_file(&manager, 1, &storage_bytes)
+            .import_file(db, &manager, 1, &storage_bytes)
             .await
             .is_err(),
         "private storage outage refuses publication",
     )?;
     let failed_id = connector
-        .file_summary(&manager, 1)
+        .file_summary(db, &manager, 1)
         .await?
         .records
         .into_iter()
@@ -535,7 +565,7 @@ pub async fn file_walkthrough() -> Result<()> {
     tx.commit().await?;
     require(
         connector
-            .import_file(&manager, 1, &storage_bytes)
+            .import_file(db, &manager, 1, &storage_bytes)
             .await?
             .receipt
             .id
@@ -546,20 +576,29 @@ pub async fn file_walkthrough() -> Result<()> {
     client.execute("UPDATE people_connector_file_exchanges SET expires_at=clock_timestamp()-interval '1 second' WHERE tenant_id=1 AND id=$1::text::uuid",&[&imported.receipt.id]).await?;
     require(
         connector
-            .download_file(&manager, 1, &imported.receipt.id)
+            .download_file(db, &manager, 1, &imported.receipt.id)
             .await
             .is_err(),
         "expired receipt cannot download",
     )?;
     require(
-        connector.import_file(&manager, 1, &bytes).await?.receipt.id != imported.receipt.id,
+        connector
+            .import_file(db, &manager, 1, &bytes)
+            .await?
+            .receipt
+            .id
+            != imported.receipt.id,
         "expired replay creates a fresh receipt",
     )?;
     let abandoned = wire(json!([]));
     let abandoned_bytes = serde_json::to_vec_pretty(&abandoned)?;
-    let abandoned_receipt = connector.import_file(&manager, 1, &abandoned_bytes).await?;
+    let abandoned_receipt = connector
+        .import_file(db, &manager, 1, &abandoned_bytes)
+        .await?;
     client.execute("UPDATE people_connector_file_exchanges SET state='pending',artifact_id=NULL,expires_at=NULL,updated_at=clock_timestamp()-interval '2 minutes' WHERE tenant_id=1 AND id=$1::text::uuid",&[&abandoned_receipt.receipt.id]).await?;
-    let next = connector.import_file(&manager, 1, &abandoned_bytes).await?;
+    let next = connector
+        .import_file(db, &manager, 1, &abandoned_bytes)
+        .await?;
     require(
         next.receipt.id != abandoned_receipt.receipt.id,
         "abandoned receipt superseded",
@@ -567,7 +606,9 @@ pub async fn file_walkthrough() -> Result<()> {
     client.execute("UPDATE people_connector_file_exchanges SET state='pending',artifact_id=NULL,expires_at=NULL WHERE tenant_id=1 AND id=$1::text::uuid",&[&next.receipt.id]).await?;
     require(
         matches!(
-            connector.import_file(&manager, 1, &abandoned_bytes).await,
+            connector
+                .import_file(db, &manager, 1, &abandoned_bytes)
+                .await,
             Err(ConnectorError::FileExchangeInProgress)
         ),
         "active pending replay refused",
@@ -575,7 +616,7 @@ pub async fn file_walkthrough() -> Result<()> {
     client.execute("UPDATE people_connector_file_exchanges SET state='failed' WHERE tenant_id=1 AND id=$1::text::uuid",&[&next.receipt.id]).await?;
     require(
         connector
-            .import_file(&manager, 1, &abandoned_bytes)
+            .import_file(db, &manager, 1, &abandoned_bytes)
             .await?
             .receipt
             .id
@@ -585,41 +626,41 @@ pub async fn file_walkthrough() -> Result<()> {
     REMAPPED.store(true, Ordering::SeqCst);
     require(
         connector
-            .download_file(&manager, 1, &v1.receipt.id)
+            .download_file(db, &manager, 1, &v1.receipt.id)
             .await
             .is_err(),
         "mapping change closes historical downloads",
     )?;
     REMAPPED.store(false, Ordering::SeqCst);
-    connector.set_enabled(&manager, 1, false).await?;
+    connector.set_enabled(db, &manager, 1, false).await?;
     require(
         connector
-            .download_file(&manager, 1, &v1.receipt.id)
+            .download_file(db, &manager, 1, &v1.receipt.id)
             .await
             .is_err(),
         "disabled connection cannot download",
     )?;
-    connector.set_enabled(&manager, 1, true).await?;
+    connector.set_enabled(db, &manager, 1, true).await?;
     // Expire Base-owned bytes on the disposable database to exercise its real purge.
     client.execute("UPDATE base_artifacts SET expires_at=created_at+interval '1 microsecond' WHERE tenant_id=1 AND company_id=1 AND owner_id=$1",&[&MODULE]).await?;
-    connector.remove_connection(&manager, 1).await?;
-    let purged = connector.purge_expired_files(&manager, 1).await?;
+    connector.remove_connection(db, &manager, 1).await?;
+    let purged = connector.purge_expired_files(db, &manager, 1).await?;
     require(
         purged.failed.is_empty() && !purged.purged.is_empty(),
         "expired bytes purged after disconnect while receipts remain",
     )?;
     connector
-        .configure_connection(&manager, 1, NATIVE_PROVIDER_ID)
+        .configure_connection(db, &manager, 1, NATIVE_PROVIDER_ID)
         .await?;
-    connector.set_enabled(&manager, 1, true).await?;
+    connector.set_enabled(db, &manager, 1, true).await?;
     require(
         connector
-            .download_file(&manager, 1, &v1.receipt.id)
+            .download_file(db, &manager, 1, &v1.receipt.id)
             .await
             .is_err(),
         "recreated connection cannot reopen prior receipts",
     )?;
-    let summary = connector.file_summary(&manager, 1).await?;
+    let summary = connector.file_summary(db, &manager, 1).await?;
     require(
         !summary.records.is_empty(),
         "receipt history survives connection removal and cleanup",
@@ -632,13 +673,14 @@ pub async fn file_walkthrough() -> Result<()> {
     // Leave one ready directory document for browser download/upload interaction.
     connector
         .synchronise(
+            db,
             &manager,
             1,
             "files-browser-bootstrap",
             SyncOptions::default(),
         )
         .await?;
-    connector.export_file(&manager, 1).await?;
+    connector.export_file(db, &manager, 1).await?;
     println!("File exchange proof complete; fixture database ready for the Files page.");
     Ok(())
 }

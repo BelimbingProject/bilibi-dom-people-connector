@@ -8,7 +8,7 @@ use bilibi_artifacts::{Operation, Owner, Reference};
 use bilibi_database::{Db, Error};
 use bilibi_party_ids::OrganisationId;
 use bilibi_settings::{Settings, Target};
-use bilibi_tenancy::{OrganisationDirectory, ProofClient, ProofFuture, Scope};
+use bilibi_tenancy::{OrganisationDirectory, ProofFuture, Scope};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -96,7 +96,7 @@ fn present(row: Value, minutes: i64) -> Result<FileReceipt> {
 }
 pub(crate) async fn policy(
     settings: &Settings,
-    client: &(impl GenericClient + Sync),
+    client: &dyn bilibi_tenancy::ReadClient,
     scope: &Scope,
     company: i64,
 ) -> Result<FilePolicy> {
@@ -117,8 +117,8 @@ pub(crate) async fn policy(
     serde_json::from_value(json!({"enabled":get(KEYS[0]),"json_enabled":get(KEYS[1]),"max_bytes":get(KEYS[2]),"max_records":get(KEYS[3]),"stale_minutes":get(KEYS[4])})).map_err(|_|ConnectorError::InvalidFile)
 }
 impl Connector {
-    pub async fn file_summary(&self, scope: &Scope, company: i64) -> Result<FileSummary> {
-        let client = self.db.get().await.map_err(Error::from)?;
+    pub async fn file_summary(&self, db: &Db, scope: &Scope, company: i64) -> Result<FileSummary> {
+        let client = db.get().await.map_err(Error::from)?;
         authorize(&**client, scope, company).await?;
         let policy = policy(&self.settings, &**client, scope, company).await?;
         let records = store::recent(&**client, scope.tenant(), company)
@@ -130,17 +130,18 @@ impl Connector {
     }
     pub async fn put_file_policy(
         &self,
+        db: &mut Db,
         scope: &Scope,
         company: i64,
         values: FilePolicy,
     ) -> Result<FilePolicy> {
-        let mut client = self.db.get().await.map_err(Error::from)?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         authorize(&**client, scope, company).await?;
         if !values.valid() {
             return Err(ConnectorError::InvalidFilePolicy);
         }
         let mut tx = self
-            .begin(&mut client, scope, "people-connector.files.policy")
+            .begin(client, scope, "people-connector.files.policy")
             .await?;
         require_writable(&tx, scope, company).await?;
         connections::find(tx.sql(), scope.tenant(), company, true).await?;
@@ -200,24 +201,31 @@ impl Connector {
     }
     pub async fn import_file(
         &self,
+        db: &mut Db,
         scope: &Scope,
         company: i64,
         bytes: &[u8],
     ) -> Result<FileExchange> {
         let (status, policy) = {
-            let client = self.db.get().await.map_err(Error::from)?;
+            let client = db.get().await.map_err(Error::from)?;
             self.file_gate(&**client, scope, company).await?
         };
         check_size(bytes, policy)?;
         let count = file_format::validate(bytes, scope.tenant(), &status, policy.max_records)?;
-        self.store_file(scope, status, "import", bytes, count).await
+        self.store_file(db, scope, status, "import", bytes, count)
+            .await
     }
-    pub async fn export_file(&self, scope: &Scope, company: i64) -> Result<FileExchange> {
+    pub async fn export_file(
+        &self,
+        db: &mut Db,
+        scope: &Scope,
+        company: i64,
+    ) -> Result<FileExchange> {
         let (status, policy) = {
-            let client = self.db.get().await.map_err(Error::from)?;
+            let client = db.get().await.map_err(Error::from)?;
             self.file_gate(&**client, scope, company).await?
         };
-        let directory = self.workforce(scope, company).await?;
+        let directory = self.workforce(db, scope, company).await?;
         if directory.freshness != crate::Freshness::Current {
             return Err(ConnectorError::DirectoryUnavailable);
         }
@@ -229,18 +237,18 @@ impl Connector {
         }
         let bytes = file_format::encode(scope.tenant(), &status, &records)?;
         check_size(&bytes, policy)?;
-        self.store_file(scope, status, "export", &bytes, records.len())
+        self.store_file(db, scope, status, "export", &bytes, records.len())
             .await
     }
     fn file_owner(&self) -> FileOwner {
         FileOwner {
-            db: self.db.clone(),
             ports: self.ports.clone(),
             settings: self.settings.clone(),
         }
     }
     async fn store_file(
         &self,
+        db: &mut Db,
         scope: &Scope,
         status: Status,
         direction: &str,
@@ -252,9 +260,9 @@ impl Connector {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        let mut client = self.db.get().await.map_err(Error::from)?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         let mut tx = self
-            .begin(&mut client, scope, "people-connector.files.reserve")
+            .begin(client, scope, "people-connector.files.reserve")
             .await?;
         require_writable(&tx, scope, company).await?;
         let c = connections::find(tx.sql(), scope.tenant(), company, true)
@@ -318,19 +326,19 @@ impl Connector {
             kind: "directory-file".into(),
         };
         let artifact = match documents
-            .put(&mut client, reference, bytes, "application/json")
+            .put(client, reference, bytes, "application/json")
             .await
         {
             Ok(artifact) => artifact,
             Err(error) => {
-                self.fail_file(scope, &pending).await?;
+                self.fail_file(db, scope, &pending).await?;
                 return Err(error.into());
             }
         };
         let publication = async {
             let mut tx = self
                 .begin(
-                    &mut client,
+                    client,
                     scope,
                     &format!("people-connector.files.{direction}"),
                 )
@@ -387,17 +395,17 @@ impl Connector {
             )
             .await?;
             if stored["artifact_id"] != artifact.id {
-                documents.delete(&mut client, &artifact.id).await?;
-                self.fail_file(scope, &pending).await?;
+                documents.delete(client, &artifact.id).await?;
+                self.fail_file(db, scope, &pending).await?;
             }
         }
         publication
     }
-    async fn fail_file(&self, scope: &Scope, pending: &Value) -> Result<()> {
+    async fn fail_file(&self, db: &mut Db, scope: &Scope, pending: &Value) -> Result<()> {
         let company = pending["platform_company_id"].as_i64().unwrap();
-        let mut client = self.db.get().await.map_err(Error::from)?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         let mut tx = self
-            .begin(&mut client, scope, "people-connector.files.failed")
+            .begin(client, scope, "people-connector.files.failed")
             .await?;
         require_writable(&tx, scope, company).await?;
         connections::find(tx.sql(), scope.tenant(), company, true).await?;
@@ -418,11 +426,12 @@ impl Connector {
     }
     pub async fn download_file(
         &self,
+        db: &mut Db,
         scope: &Scope,
         company: i64,
         id: &str,
     ) -> Result<bilibi_artifacts::Document> {
-        let mut client = self.db.get().await.map_err(Error::from)?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         authorize(&**client, scope, company).await?;
         let row = store::fetch(&**client, scope.tenant(), company, id).await?;
         if !readable(&row) {
@@ -433,7 +442,7 @@ impl Connector {
             .artifacts
             .for_owner(scope, OrganisationId::new(company)?, &owner)
             .read(
-                &mut client,
+                client,
                 row["artifact_id"]
                     .as_str()
                     .ok_or(ConnectorError::NotFound)?,
@@ -442,31 +451,33 @@ impl Connector {
     }
     pub(crate) async fn cleanup_retained_file(
         &self,
+        db: &mut Db,
         scope: &Scope,
         company: i64,
         artifact: &str,
     ) -> Result<()> {
-        let mut client = self.db.get().await.map_err(Error::from)?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         authorize(&**client, scope, company).await?;
         let owner = self.file_owner();
         self.artifacts
             .for_owner(scope, OrganisationId::new(company)?, &owner)
-            .delete(&mut client, artifact)
+            .delete(client, artifact)
             .await
             .map_err(|_| ConnectorError::ArtifactCleanupFailed)
     }
     pub async fn purge_expired_files(
         &self,
+        db: &mut Db,
         scope: &Scope,
         company: i64,
     ) -> Result<bilibi_artifacts::Recovery> {
-        let mut client = self.db.get().await.map_err(Error::from)?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         authorize(&**client, scope, company).await?;
         let owner = self.file_owner();
         Ok(self
             .artifacts
             .for_owner(scope, OrganisationId::new(company)?, &owner)
-            .purge_expired(&mut client)
+            .purge_expired(client)
             .await?)
     }
 }
@@ -480,7 +491,6 @@ fn check_size(bytes: &[u8], policy: FilePolicy) -> Result<()> {
 
 // Its stable ID AND concrete Rust type are persisted by Base. Never select it from a request.
 struct FileOwner {
-    db: Db,
     ports: Arc<bilibi_ports::Ports>,
     settings: Arc<Settings>,
 }
@@ -490,7 +500,7 @@ impl Owner for FileOwner {
     }
     fn authorize<'a>(
         &'a self,
-        proof: &'a dyn ProofClient,
+        proof: &'a dyn bilibi_tenancy::ReadClient,
         scope: &'a Scope,
         company: OrganisationId,
         operation: Operation,
@@ -521,13 +531,13 @@ impl Owner for FileOwner {
             if !matches!(operation, Operation::Create | Operation::Read) {
                 return Err(Error::Forbidden);
             }
-            let client = self.db.get().await.map_err(Error::from)?;
-            let current = people::company(&self.ports, &**client, scope, company.get())
+            let connection = proof.connection().ok_or(Error::Internal)?;
+            let current = people::company(&self.ports, connection, scope, company.get())
                 .await
                 .map_err(|_| Error::Forbidden)?
                 .require_current()
                 .map_err(|_| Error::Forbidden)?;
-            let policy = policy(&self.settings, &**client, scope, company.get())
+            let policy = policy(&self.settings, proof, scope, company.get())
                 .await
                 .map_err(|_| Error::Forbidden)?;
             if !policy.enabled || !policy.json_enabled {

@@ -5,10 +5,10 @@ use crate::{
     CREDENTIAL_KEY, NATIVE_PROVIDER_ID,
 };
 use bilibi_artifacts::{Operation, Owner, Reference};
-use bilibi_database::{Error, MutationTransaction};
+use bilibi_database::{Db, Error, MutationTransaction};
 use bilibi_party_ids::OrganisationId;
 use bilibi_settings::Target;
-use bilibi_tenancy::{OrganisationDirectory, ProofClient, ProofFuture, Scope};
+use bilibi_tenancy::{OrganisationDirectory, ProofFuture, Scope};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -212,8 +212,8 @@ impl Backup<'_> {
                 .ok_or(ConnectorError::InvalidBackupPolicy)?,
         })
     }
-    pub async fn summary(&self, scope: &Scope, company: i64) -> Result<BackupSummary> {
-        let client = self.connector.db.get().await.map_err(Error::from)?;
+    pub async fn summary(&self, db: &Db, scope: &Scope, company: i64) -> Result<BackupSummary> {
+        let client = db.get().await.map_err(Error::from)?;
         authorize(&**client, scope, company).await?;
         let policy = self.policy(&**client, scope, company).await?;
         let records=client.query("SELECT to_jsonb(b) FROM people_connector_backups b WHERE tenant_id=$1 AND platform_company_id=$2 ORDER BY inserted_at DESC,id DESC LIMIT 20",&[&scope.tenant(),&company]).await.map_err(Error::from)?.into_iter().map(|r|present(r.get(0))).collect::<Result<_>>()?;
@@ -226,11 +226,12 @@ impl Backup<'_> {
     }
     pub async fn configure(
         &self,
+        db: &mut Db,
         scope: &Scope,
         company: i64,
         policy: BackupPolicyUpdate,
     ) -> Result<BackupPolicy> {
-        let mut client = self.connector.db.get().await.map_err(Error::from)?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         authorize(&**client, scope, company).await?;
         if policy
             .retention_days
@@ -243,7 +244,7 @@ impl Backup<'_> {
         }
         let mut tx = self
             .connector
-            .begin(&mut client, scope, "people-connector.backup.policy")
+            .begin(client, scope, "people-connector.backup.policy")
             .await?;
         require_writable(&tx, scope, company).await?;
         connections::find(tx.sql(), scope.tenant(), company, true).await?;
@@ -367,12 +368,12 @@ impl Backup<'_> {
         }
         Ok(snapshot)
     }
-    pub async fn create(&self, scope: &Scope, company: i64) -> Result<BackupReceipt> {
-        let mut client = self.connector.db.get().await.map_err(Error::from)?;
+    pub async fn create(&self, db: &mut Db, scope: &Scope, company: i64) -> Result<BackupReceipt> {
+        let client = db.get_mut().await.map_err(Error::from)?;
         authorize(&**client, scope, company).await?;
         let mut tx = self
             .connector
-            .begin(&mut client, scope, "people-connector.backup.reserved")
+            .begin(client, scope, "people-connector.backup.reserved")
             .await?;
         let c = self.lock(&tx, scope, company).await?;
         self.idle(tx.sql(), &c).await?;
@@ -393,7 +394,7 @@ impl Backup<'_> {
                 .for_owner(scope, OrganisationId::new(company)?, &owner);
         let artifact = match documents
             .put(
-                &mut client,
+                client,
                 Reference {
                     subject: id.clone(),
                     kind: "connection-backup".into(),
@@ -405,16 +406,14 @@ impl Backup<'_> {
         {
             Ok(v) => v,
             Err(e) => {
-                // Return this pool slot before failure bookkeeping acquires one.
-                drop(client);
-                self.fail(scope, company, &id).await?;
+                self.fail(db, scope, company, &id).await?;
                 return Err(e.into());
             }
         };
         let publication = async {
             let mut tx = self
                 .connector
-                .begin(&mut client, scope, "people-connector.backup.created")
+                .begin(client, scope, "people-connector.backup.created")
                 .await?;
             let current = self.lock(&tx, scope, company).await?;
             if current.id != c.id {
@@ -443,19 +442,17 @@ impl Backup<'_> {
         if publication.is_err() {
             let stored = store::fetch(&**client, scope.tenant(), company, &id, false).await?;
             if stored["artifact_id"] != artifact.id {
-                documents.delete(&mut client, &artifact.id).await?;
-                // Return this pool slot before failure bookkeeping acquires one.
-                drop(client);
-                self.fail(scope, company, &id).await?;
+                documents.delete(client, &artifact.id).await?;
+                self.fail(db, scope, company, &id).await?;
             }
         }
         publication
     }
-    async fn fail(&self, scope: &Scope, company: i64, id: &str) -> Result<()> {
-        let mut client = self.connector.db.get().await.map_err(Error::from)?;
+    async fn fail(&self, db: &mut Db, scope: &Scope, company: i64, id: &str) -> Result<()> {
+        let client = db.get_mut().await.map_err(Error::from)?;
         let mut tx = self
             .connector
-            .begin(&mut client, scope, "people-connector.backup.failed")
+            .begin(client, scope, "people-connector.backup.failed")
             .await?;
         require_writable(&tx, scope, company).await?;
         connections::find(tx.sql(), scope.tenant(), company, true).await?;
@@ -469,8 +466,8 @@ impl Backup<'_> {
         tx.commit().await?;
         Ok(())
     }
-    async fn read(&self, scope: &Scope, company: i64, id: &str) -> Result<Value> {
-        let mut client = self.connector.db.get().await.map_err(Error::from)?;
+    async fn read(&self, db: &mut Db, scope: &Scope, company: i64, id: &str) -> Result<Value> {
+        let client = db.get_mut().await.map_err(Error::from)?;
         authorize(&**client, scope, company).await?;
         let row = store::fetch(&**client, scope.tenant(), company, id, false).await?;
         readable(&row)?;
@@ -479,7 +476,7 @@ impl Backup<'_> {
             .artifacts
             .for_owner(scope, OrganisationId::new(company)?, &BackupOwner)
             .read(
-                &mut client,
+                client,
                 row["artifact_id"]
                     .as_str()
                     .ok_or(ConnectorError::InvalidBackup)?,
@@ -554,12 +551,18 @@ impl Backup<'_> {
         }
         Ok(())
     }
-    pub async fn preview(&self, scope: &Scope, company: i64, id: &str) -> Result<BackupPreview> {
-        let saved = self.read(scope, company, id).await?;
-        let mut client = self.connector.db.get().await.map_err(Error::from)?;
+    pub async fn preview(
+        &self,
+        db: &mut Db,
+        scope: &Scope,
+        company: i64,
+        id: &str,
+    ) -> Result<BackupPreview> {
+        let saved = self.read(db, scope, company, id).await?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         let mut tx = self
             .connector
-            .begin(&mut client, scope, "people-connector.backup.previewed")
+            .begin(client, scope, "people-connector.backup.previewed")
             .await?;
         let c = self.lock(&tx, scope, company).await?;
         self.idle(tx.sql(), &c).await?;
@@ -597,6 +600,7 @@ impl Backup<'_> {
     }
     pub async fn restore(
         &self,
+        db: &mut Db,
         scope: &Scope,
         company: i64,
         id: &str,
@@ -606,11 +610,11 @@ impl Backup<'_> {
         if !confirmed {
             return Err(ConnectorError::ConfirmationRequired);
         }
-        let saved = self.read(scope, company, id).await?;
-        let mut client = self.connector.db.get().await.map_err(Error::from)?;
+        let saved = self.read(db, scope, company, id).await?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         let mut tx = self
             .connector
-            .begin(&mut client, scope, "people-connector.backup.restored")
+            .begin(client, scope, "people-connector.backup.restored")
             .await?;
         let c = self.lock(&tx, scope, company).await?;
         let before = store::fetch(tx.sql(), scope.tenant(), company, id, true).await?;
@@ -704,15 +708,17 @@ impl Backup<'_> {
             replayed,
         })
     }
-    pub async fn recover(&self, scope: &Scope, company: i64, id: &str) -> Result<SyncRun> {
-        let mut client = self.connector.db.get().await.map_err(Error::from)?;
+    pub async fn recover(
+        &self,
+        db: &mut Db,
+        scope: &Scope,
+        company: i64,
+        id: &str,
+    ) -> Result<SyncRun> {
+        let client = db.get_mut().await.map_err(Error::from)?;
         let tx = self
             .connector
-            .begin(
-                &mut client,
-                scope,
-                "people-connector.backup.recovery_requested",
-            )
+            .begin(client, scope, "people-connector.backup.recovery_requested")
             .await?;
         let c = self.lock(&tx, scope, company).await?;
         let row = store::fetch(tx.sql(), scope.tenant(), company, id, false).await?;
@@ -730,9 +736,9 @@ impl Backup<'_> {
         )
         .await?;
         tx.commit().await?;
-        drop(client);
         self.connector
             .synchronise_connection(
+                db,
                 scope,
                 company,
                 &format!("recovery:{id}"),
@@ -744,8 +750,13 @@ impl Backup<'_> {
             )
             .await
     }
-    pub async fn purge_expired(&self, scope: &Scope, company: i64) -> Result<BackupPurge> {
-        let client = self.connector.db.get().await.map_err(Error::from)?;
+    pub async fn purge_expired(
+        &self,
+        db: &mut Db,
+        scope: &Scope,
+        company: i64,
+    ) -> Result<BackupPurge> {
+        let client = db.get().await.map_err(Error::from)?;
         authorize(&**client, scope, company).await?;
         let retry = self
             .connector
@@ -762,11 +773,10 @@ impl Backup<'_> {
             .as_i64()
             .ok_or(ConnectorError::InvalidBackup)?;
         let rows=client.query("SELECT id::text FROM people_connector_backups WHERE tenant_id=$1 AND platform_company_id=$2 AND state='ready' AND expires_at<=clock_timestamp() AND purge_held_at IS NULL AND (purge_attempted_at IS NULL OR purge_attempted_at<=clock_timestamp()-($3::bigint*interval '1 minute')) ORDER BY expires_at,id LIMIT $4",&[&scope.tenant(),&company,&retry,&batch]).await.map_err(Error::from)?;
-        drop(client);
         let mut report = BackupPurge::default();
         for row in rows {
             let id: String = row.get(0);
-            if self.purge(scope, company, &id, false).await.is_ok() {
+            if self.purge(db, scope, company, &id, false).await.is_ok() {
                 report.deleted.push(id);
             } else {
                 report.errors.push(id);
@@ -774,14 +784,27 @@ impl Backup<'_> {
         }
         Ok(report)
     }
-    pub async fn retry_purge(&self, scope: &Scope, company: i64, id: &str) -> Result<()> {
-        self.purge(scope, company, id, true).await
+    pub async fn retry_purge(
+        &self,
+        db: &mut bilibi_database::Db,
+        scope: &Scope,
+        company: i64,
+        id: &str,
+    ) -> Result<()> {
+        self.purge(db, scope, company, id, true).await
     }
-    async fn purge(&self, scope: &Scope, company: i64, id: &str, retry: bool) -> Result<()> {
-        let mut client = self.connector.db.get().await.map_err(Error::from)?;
+    async fn purge(
+        &self,
+        db: &mut Db,
+        scope: &Scope,
+        company: i64,
+        id: &str,
+        retry: bool,
+    ) -> Result<()> {
+        let client = db.get_mut().await.map_err(Error::from)?;
         let mut tx = self
             .connector
-            .begin(&mut client, scope, "people-connector.backup.purge")
+            .begin(client, scope, "people-connector.backup.purge")
             .await?;
         require_writable(&tx, scope, company).await?;
         connections::find(tx.sql(), scope.tenant(), company, true).await?;
@@ -836,7 +859,7 @@ impl Backup<'_> {
             .artifacts
             .for_owner(scope, OrganisationId::new(company)?, &BackupOwner)
             .delete(
-                &mut client,
+                client,
                 row["artifact_id"]
                     .as_str()
                     .ok_or(ConnectorError::InvalidBackup)?,
@@ -844,7 +867,7 @@ impl Backup<'_> {
             .await;
         let mut tx = self
             .connector
-            .begin(&mut client, scope, "people-connector.backup.purge_outcome")
+            .begin(client, scope, "people-connector.backup.purge_outcome")
             .await?;
         require_writable(&tx, scope, company).await?;
         connections::find(tx.sql(), scope.tenant(), company, true).await?;
@@ -898,7 +921,7 @@ impl Owner for BackupOwner {
     }
     fn authorize<'a>(
         &'a self,
-        proof: &'a dyn ProofClient,
+        proof: &'a dyn bilibi_tenancy::ReadClient,
         scope: &'a Scope,
         company: OrganisationId,
         operation: Operation,

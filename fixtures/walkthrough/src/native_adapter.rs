@@ -172,21 +172,30 @@ pub(super) async fn run(url: &str, live: bool) -> Result<()> {
     bilibi_core::link();
     bilibi_domains::link();
     bilibi_extensions::link();
-    let db = bilibi_database::pool(url)?;
+    let pool = bilibi_database_pool::pool(url)?;
+    let mut unit = pool.open();
+    let db = &mut unit;
     let modules = bilibi_module_registry::discover()?;
-    bilibi_database::migrate(&db, &modules).await?;
+    bilibi_database::migrate(db, &modules).await?;
     if !live {
-        bilibi_walkthrough_fixture::install(&db).await?;
+        bilibi_walkthrough_fixture::install(db).await?;
     }
     let mut services = Services::default();
-    services.provide("bootstrap.database", Arc::new(db.clone()))?;
+    services.provide(
+        "bootstrap.independent",
+        std::sync::Arc::new(pool.independent()),
+    )?;
+    services.provide(
+        "bootstrap.background",
+        std::sync::Arc::new(pool.background()),
+    )?;
     services.provide("bootstrap.composition", Arc::new(bilibi_web::composition()))?;
     services.install(&modules)?;
     services
         .get::<bilibi_base::step_up::StepUp>(bilibi_base::step_up::SERVICE)?
         .set_enforced(false);
     let grants = services.get::<Grants>("base/authz.grants")?;
-    grants.reconcile().await?;
+    grants.reconcile(db).await?;
     let authentication = services.get::<Authentication>("base/tenancy.authentication")?;
     let client = db.get().await?;
     let admin = authentication
@@ -198,6 +207,7 @@ pub(super) async fn run(url: &str, live: bool) -> Result<()> {
     for key in [VIEW, MANAGE] {
         grants
             .set_direct(
+                db,
                 &admin,
                 1,
                 key,
@@ -219,7 +229,7 @@ pub(super) async fn run(url: &str, live: bool) -> Result<()> {
     };
     if live {
         let context = PortContext {
-            client: (&client).into(),
+            db,
             ports: &real_ports,
         };
         let records = pages(context, &a).await?;
@@ -243,13 +253,14 @@ pub(super) async fn run(url: &str, live: bool) -> Result<()> {
         )?;
         saved(
             connector
-                .configure_connection(&manager, 1, NATIVE_PROVIDER_ID)
+                .configure_connection(db, &manager, 1, NATIVE_PROVIDER_ID)
                 .await,
         )?;
-        saved(connector.set_enabled(&manager, 1, true).await)?;
+        saved(connector.set_enabled(db, &manager, 1, true).await)?;
         saved(
             connector
                 .put_sync_policy(
+                    db,
                     &manager,
                     1,
                     SyncPolicyUpdate {
@@ -261,7 +272,7 @@ pub(super) async fn run(url: &str, live: bool) -> Result<()> {
         )?;
         let first = saved(
             connector
-                .synchronise(&manager, 1, "ka1-live", SyncOptions::default())
+                .synchronise(db, &manager, 1, "ka1-live", SyncOptions::default())
                 .await,
         )?;
         prove(
@@ -270,7 +281,7 @@ pub(super) async fn run(url: &str, live: bool) -> Result<()> {
         )?;
         let changes = saved(
             connector
-                .synchronise(&manager, 1, "ka1-live-changes", SyncOptions::default())
+                .synchronise(db, &manager, 1, "ka1-live-changes", SyncOptions::default())
                 .await,
         )?;
         prove(
@@ -280,6 +291,7 @@ pub(super) async fn run(url: &str, live: bool) -> Result<()> {
         saved(
             connector
                 .synchronise(
+                    db,
                     &manager,
                     1,
                     "ka1-live-full",
@@ -317,10 +329,7 @@ pub(super) async fn run(url: &str, live: bool) -> Result<()> {
     );
     let catalog = Catalog::build(&deployment, consumers, contributions)?;
     let ports = Arc::new(Ports::from_catalog(&catalog, &deployment)?);
-    let context = PortContext {
-        client: (&client).into(),
-        ports: &ports,
-    };
+    let context = PortContext { db, ports: &ports };
     let records = pages(context, &a).await?;
     prove(
         records.len() == 3
@@ -506,13 +515,14 @@ pub(super) async fn run(url: &str, live: bool) -> Result<()> {
     )?;
     saved(
         connector
-            .configure_connection(&manager, 1, NATIVE_PROVIDER_ID)
+            .configure_connection(db, &manager, 1, NATIVE_PROVIDER_ID)
             .await,
     )?;
-    saved(connector.set_enabled(&manager, 1, true).await)?;
+    saved(connector.set_enabled(db, &manager, 1, true).await)?;
     saved(
         connector
             .put_sync_policy(
+                db,
                 &manager,
                 1,
                 SyncPolicyUpdate {
@@ -524,20 +534,21 @@ pub(super) async fn run(url: &str, live: bool) -> Result<()> {
     )?;
     let first = saved(
         connector
-            .synchronise(&manager, 1, "ka1-bootstrap", SyncOptions::default())
+            .synchronise(db, &manager, 1, "ka1-bootstrap", SyncOptions::default())
             .await,
     )?;
     prove(
         first.state == RunState::Succeeded && first.applied == 4 && first.refused == 0,
         "native adapter feeds the real sync engine",
     )?;
-    let before = saved(connector.workforce(&manager, 1).await)?;
-    let checkpoint = saved(connector.sync_summary(&manager, 1).await)?.checkpoint_version;
+    let before = saved(connector.workforce(db, &manager, 1).await)?;
+    let checkpoint = saved(connector.sync_summary(db, &manager, 1).await)?.checkpoint_version;
     for mode in [4, 5] {
         MODE.store(mode, Ordering::SeqCst);
         let run = saved(
             connector
                 .synchronise(
+                    db,
                     &manager,
                     1,
                     &format!("ka1-unavailable-{mode}"),
@@ -548,8 +559,8 @@ pub(super) async fn run(url: &str, live: bool) -> Result<()> {
         prove(
             run.state == RunState::Unavailable
                 && run.applied == 0
-                && saved(connector.workforce(&manager, 1).await)? == before
-                && saved(connector.sync_summary(&manager, 1).await)?.checkpoint_version
+                && saved(connector.workforce(db, &manager, 1).await)? == before
+                && saved(connector.sync_summary(db, &manager, 1).await)?.checkpoint_version
                     == checkpoint,
             "unavailable employee or organisation discards every staged page; checkpoint stays put",
         )?;
@@ -557,14 +568,7 @@ pub(super) async fn run(url: &str, live: bool) -> Result<()> {
     let absent = Ports::default();
     let p = saved(
         NativePeopleAdapter
-            .read(
-                PortContext {
-                    ports: &absent,
-                    ..context
-                },
-                &a,
-                &r,
-            )
+            .read(PortContext { db, ports: &absent }, &a, &r)
             .await,
     )?;
     prove(

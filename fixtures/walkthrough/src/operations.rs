@@ -19,23 +19,32 @@ fn require(ok: bool, message: &str) -> Result<()> {
 }
 /// Exercises the actual facade, Settings, Audit and Artifacts on a disposable database.
 pub async fn operations_walkthrough() -> Result<()> {
-    let db = bilibi_database::pool(&std::env::var("DATABASE_URL")?)?;
+    let pool = bilibi_database_pool::pool(&std::env::var("DATABASE_URL")?)?;
+    let mut unit = pool.open();
+    let db = &mut unit;
     bilibi_base::link();
     bilibi_core::link();
     bilibi_domains::link();
     bilibi_extensions::link();
     let modules = bilibi_module_registry::discover()?;
-    bilibi_database::migrate(&db, &modules).await?;
-    bilibi_walkthrough_fixture::install(&db).await?;
+    bilibi_database::migrate(db, &modules).await?;
+    bilibi_walkthrough_fixture::install(db).await?;
     let mut services = Services::default();
-    services.provide("bootstrap.database", Arc::new(db.clone()))?;
+    services.provide(
+        "bootstrap.independent",
+        std::sync::Arc::new(pool.independent()),
+    )?;
+    services.provide(
+        "bootstrap.background",
+        std::sync::Arc::new(pool.background()),
+    )?;
     services.provide("bootstrap.composition", Arc::new(bilibi_web::composition()))?;
     services.install(&modules)?;
     services
         .get::<bilibi_base::step_up::StepUp>(bilibi_base::step_up::SERVICE)?
         .set_enforced(false);
     let auth = services.get::<Authentication>("base/tenancy.authentication")?;
-    let mut client = db.get().await?;
+    let mut client = bilibi_walkthrough_fixture::checking().await?;
     let admin = auth
         .authenticate(&**client, 1, 4, "operations-fixture".into())
         .await?;
@@ -46,10 +55,11 @@ pub async fn operations_walkthrough() -> Result<()> {
         .authenticate(&**client, 1, 2, "operations-fixture".into())
         .await?;
     let grants = services.get::<Grants>("base/authz.grants")?;
-    grants.reconcile().await?;
+    grants.reconcile(db).await?;
     for key in [VIEW, MANAGE] {
         grants
             .set_direct(
+                db,
                 &admin,
                 1,
                 key,
@@ -98,14 +108,14 @@ pub async fn operations_walkthrough() -> Result<()> {
     )?;
     require(
         matches!(
-            connector.run_doctor(&viewer, 1).await,
+            connector.run_doctor(db, &viewer, 1).await,
             Err(ConnectorError::Unauthorized)
         ),
         "doctor requires company management",
     )?;
     require(
         matches!(
-            connector.purge(&manager, 100).await,
+            connector.purge(db, &manager, 100).await,
             Err(ConnectorError::Unauthorized | ConnectorError::NotFound)
         ),
         "foreign tenant cannot be purged",
@@ -122,7 +132,7 @@ pub async fn operations_walkthrough() -> Result<()> {
         Providers::installed(),
         Arc::new(Ports::from_catalog(&absent_catalog, &deployment)?),
     )?;
-    let absent_report = absent.run_doctor(&manager, 1).await?;
+    let absent_report = absent.run_doctor(db, &manager, 1).await?;
     require(
         absent_report
             .checks
@@ -131,10 +141,10 @@ pub async fn operations_walkthrough() -> Result<()> {
         "People absence remains diagnosable",
     )?;
     require(
-        absent.purge(&manager, 1).await?.deleted.is_empty(),
+        absent.purge(db, &manager, 1).await?.deleted.is_empty(),
         "retention operates with People absent",
     )?;
-    let report = connector.run_doctor(&manager, 1).await?;
+    let report = connector.run_doctor(db, &manager, 1).await?;
     require(
         report
             .checks
@@ -145,7 +155,7 @@ pub async fn operations_walkthrough() -> Result<()> {
     client.batch_execute("CREATE FUNCTION kc5_audit_hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture audit hold'; END $$; CREATE TRIGGER kc5_audit_hold BEFORE INSERT ON base_audit_actions FOR EACH ROW WHEN (NEW.event='people-connector.doctor') EXECUTE FUNCTION kc5_audit_hold()").await?;
     require(
         matches!(
-            connector.run_doctor(&manager, 1).await,
+            connector.run_doctor(db, &manager, 1).await,
             Err(ConnectorError::AuditUnavailable)
         ),
         "doctor fails closed when audit cannot record its findings",
@@ -155,7 +165,7 @@ pub async fn operations_walkthrough() -> Result<()> {
             "DROP TRIGGER kc5_audit_hold ON base_audit_actions; DROP FUNCTION kc5_audit_hold()",
         )
         .await?;
-    let p = connector.retention_policy(&manager, 1).await?;
+    let p = connector.retention_policy(db, &manager, 1).await?;
     require(
         p.sync_days.is_none()
             && p.webhook_days.is_none()
@@ -174,7 +184,7 @@ pub async fn operations_walkthrough() -> Result<()> {
         require(
             matches!(
                 connector
-                    .put_retention_policy(&manager, 1, bad.as_object().unwrap())
+                    .put_retention_policy(db, &manager, 1, bad.as_object().unwrap())
                     .await,
                 Err(ConnectorError::InvalidRetentionPolicy)
             ),
@@ -182,12 +192,12 @@ pub async fn operations_walkthrough() -> Result<()> {
         )?;
     }
     connector
-        .configure_connection(&manager, 1, NATIVE_PROVIDER_ID)
+        .configure_connection(db, &manager, 1, NATIVE_PROVIDER_ID)
         .await?;
-    connector.set_enabled(&manager, 1, true).await?;
+    connector.set_enabled(db, &manager, 1, true).await?;
     let connection:i64=client.query_one("SELECT id FROM people_connector_connections WHERE tenant_id=1 AND platform_company_id=1",&[]).await?.get(0);
     client.execute("INSERT INTO people_connector_sync_checkpoints(tenant_id,connection_id,version,as_of_at,bootstrap_required) VALUES(1,$1,1,clock_timestamp(),true)",&[&connection]).await?;
-    let restored = connector.run_doctor(&manager, 1).await?;
+    let restored = connector.run_doctor(db, &manager, 1).await?;
     require(
         restored
             .checks
@@ -213,7 +223,7 @@ pub async fn operations_walkthrough() -> Result<()> {
         let id:i64=client.query_one("INSERT INTO people_connector_sync_runs(tenant_id,connection_id,platform_company_id,provider_id,idempotency_key,pass,state,started_at,finished_at) VALUES(1,$1,1,'people.native',$2,'bootstrap',$3,clock_timestamp()-make_interval(days=>$4::int),CASE WHEN $3::varchar='running' THEN NULL ELSE clock_timestamp()-make_interval(days=>$4::int) END) RETURNING id",&[&connection,&key,&state,&age]).await?.get(0);
         runs.push(id);
     }
-    let config = connector.run_doctor(&manager, 1).await?;
+    let config = connector.run_doctor(db, &manager, 1).await?;
     require(
         config
             .checks
@@ -229,7 +239,7 @@ pub async fn operations_walkthrough() -> Result<()> {
         "doctor identifies missing adapter",
     )?;
     client.execute("UPDATE people_connector_connections SET workforce_company_id=workforce_company_id+1 WHERE tenant_id=1 AND id=$1",&[&connection]).await?;
-    let report = connector.run_doctor(&manager, 1).await?;
+    let report = connector.run_doctor(db, &manager, 1).await?;
     require(
         report
             .checks
@@ -243,10 +253,11 @@ pub async fn operations_walkthrough() -> Result<()> {
         client.execute("INSERT INTO people_connector_webhook_deliveries(tenant_id,connection_id,delivery_hash,body_hash,received_at) VALUES(1,$1,$2,$2,(clock_timestamp() AT TIME ZONE 'UTC')-make_interval(hours=>$3))",&[&connection,&hash,&hours]).await?;
         client.execute("INSERT INTO people_connector_webhook_nonces(tenant_id,connection_id,nonce_hash,received_at) VALUES(1,$1,$2,(clock_timestamp() AT TIME ZONE 'UTC')-make_interval(hours=>$3))",&[&connection,&hash,&hours]).await?;
     }
-    let kept = connector.purge(&manager, 1).await?;
+    let kept = connector.purge(db, &manager, 1).await?;
     require(kept.deleted.is_empty(), "unset policy removes nothing")?;
     connector
         .put_retention_policy(
+            db,
             &manager,
             1,
             json!({"sync_days":1,"webhook_days":1,"file_days":1,"batch_size":1})
@@ -256,7 +267,7 @@ pub async fn operations_walkthrough() -> Result<()> {
         .await?;
     // One failed candidate must not starve a later batch. The trigger is fixture-only.
     client.batch_execute(&format!("CREATE FUNCTION kc5_hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.id={} THEN RAISE EXCEPTION 'fixture deletion hold'; END IF; RETURN OLD; END $$; CREATE TRIGGER kc5_hold BEFORE DELETE ON people_connector_sync_runs FOR EACH ROW EXECUTE FUNCTION kc5_hold();",runs[0])).await?;
-    let first = connector.purge(&manager, 1).await?;
+    let first = connector.purge(db, &manager, 1).await?;
     require(
         first
             .errors
@@ -269,7 +280,7 @@ pub async fn operations_walkthrough() -> Result<()> {
             && first.deleted.iter().any(|r| r.kind == "nonce"),
         "other record types commit despite a failed sync deletion",
     )?;
-    let second = connector.purge(&manager, 1).await?;
+    let second = connector.purge(db, &manager, 1).await?;
     require(
         second
             .deleted
@@ -283,7 +294,7 @@ pub async fn operations_walkthrough() -> Result<()> {
         "webhook replay guards survive twice the signing skew",
     )?;
     client.batch_execute("DROP TRIGGER kc5_hold ON people_connector_sync_runs; DROP FUNCTION kc5_hold(); UPDATE people_connector_retention_attempts SET attempted_at=clock_timestamp()-interval '61 minutes' WHERE tenant_id=1 AND platform_company_id=1").await?;
-    let retry = connector.purge(&manager, 1).await?;
+    let retry = connector.purge(db, &manager, 1).await?;
     require(
         retry.deleted.iter().any(|r| r.id == runs[0].to_string()),
         "expired hold retries successfully",
@@ -297,8 +308,8 @@ pub async fn operations_walkthrough() -> Result<()> {
     client.execute("UPDATE people_connector_sync_runs SET state='failed',finished_at=clock_timestamp()-interval '3 days',started_at=clock_timestamp()-interval '3 days' WHERE tenant_id=1 AND id=$1",&[&runs[4]]).await?;
     let latest:i64=client.query_one("INSERT INTO people_connector_sync_runs(tenant_id,connection_id,platform_company_id,provider_id,idempotency_key,pass,state,started_at,finished_at) VALUES(1,$1,1,'people.native','latest-completed','bootstrap','failed',clock_timestamp()-interval '2 days',clock_timestamp()-interval '2 days') RETURNING id",&[&connection]).await?.get(0);
     client.execute("UPDATE people_connector_sync_runs SET started_at=clock_timestamp()-interval '4 days',finished_at=clock_timestamp()-interval '4 days' WHERE tenant_id=1 AND id=$1",&[&runs[3]]).await?;
-    connector.purge(&manager, 1).await?;
-    connector.purge(&manager, 1).await?;
+    connector.purge(db, &manager, 1).await?;
+    connector.purge(db, &manager, 1).await?;
     let count:i64=client.query_one("SELECT count(*) FROM people_connector_sync_runs WHERE tenant_id=1 AND connection_id=$1 AND id IN ($2,$3)",&[&connection,&runs[1],&latest]).await?.get(0);
     require(
         count == 2,
@@ -337,6 +348,7 @@ pub async fn operations_walkthrough() -> Result<()> {
     tx.commit().await?;
     connector
         .put_file_policy(
+            db,
             &manager,
             1,
             FilePolicy {
@@ -351,11 +363,14 @@ pub async fn operations_walkthrough() -> Result<()> {
     let bytes = serde_json::to_vec(
         &json!({"format":"people-directory-v1","tenant_id":1,"platform_company_id":1,"workforce_source_id":"people/native","workforce_company_id":1001,"records":[]}),
     )?;
-    let receipt = connector.import_file(&manager, 1, &bytes).await?.receipt;
+    let receipt = connector
+        .import_file(db, &manager, 1, &bytes)
+        .await?
+        .receipt;
     client.execute("UPDATE people_connector_file_exchanges SET inserted_at=clock_timestamp()-interval '5 days' WHERE tenant_id=1 AND id::text=$1",&[&receipt.id]).await?;
     require(
         connector
-            .purge(&manager, 1)
+            .purge(db, &manager, 1)
             .await?
             .deleted
             .iter()
@@ -364,7 +379,7 @@ pub async fn operations_walkthrough() -> Result<()> {
     )?;
     client.execute("UPDATE people_connector_file_exchanges SET expires_at=clock_timestamp()-interval '2 days' WHERE tenant_id=1 AND id::text=$1",&[&receipt.id]).await?;
     client.execute("INSERT INTO people_connector_file_exchanges(id,tenant_id,platform_company_id,connection_id,workforce_source_id,workforce_company_id,direction,sha256,record_count,state,inserted_at,updated_at) SELECT gen_random_uuid(),tenant_id,platform_company_id,connection_id,workforce_source_id,workforce_company_id,direction,sha256,record_count,'pending',clock_timestamp()-interval '5 days',clock_timestamp()-interval '5 days' FROM people_connector_file_exchanges WHERE tenant_id=1 AND id::text=$1",&[&receipt.id]).await?;
-    let report = connector.run_doctor(&manager, 1).await?;
+    let report = connector.run_doctor(db, &manager, 1).await?;
     require(
         report
             .checks
@@ -377,7 +392,7 @@ pub async fn operations_walkthrough() -> Result<()> {
         "doctor counts expired and abandoned receipts",
     )?;
     client.batch_execute("CREATE FUNCTION kc5_artifact_hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture artifact hold'; END $$; CREATE TRIGGER kc5_artifact_hold BEFORE UPDATE ON base_artifacts FOR EACH ROW EXECUTE FUNCTION kc5_artifact_hold()").await?;
-    let held = connector.purge(&manager, 1).await?;
+    let held = connector.purge(db, &manager, 1).await?;
     require(
         held.errors.iter().any(|r| {
             r.id == receipt.id
@@ -398,7 +413,7 @@ pub async fn operations_walkthrough() -> Result<()> {
     client.execute("UPDATE base_artifacts SET expires_at=created_at+interval '1 microsecond' WHERE tenant_id=1 AND public_id=$1",&[&receipt.artifact_id]).await?;
     // Block the receipt deletion AFTER Artifacts commits cleanup: retry must be idempotent.
     client.batch_execute("CREATE FUNCTION kc5_receipt_hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture receipt hold'; END $$; CREATE TRIGGER kc5_receipt_hold BEFORE DELETE ON people_connector_file_exchanges FOR EACH ROW EXECUTE FUNCTION kc5_receipt_hold()").await?;
-    let result = connector.purge(&manager, 1).await?;
+    let result = connector.purge(db, &manager, 1).await?;
     require(
         result
             .errors
@@ -409,7 +424,7 @@ pub async fn operations_walkthrough() -> Result<()> {
     client.batch_execute("DROP TRIGGER kc5_receipt_hold ON people_connector_file_exchanges; DROP FUNCTION kc5_receipt_hold(); UPDATE people_connector_retention_attempts SET attempted_at=clock_timestamp()-interval '61 minutes' WHERE tenant_id=1 AND platform_company_id=1").await?;
     require(
         connector
-            .purge(&manager, 1)
+            .purge(db, &manager, 1)
             .await?
             .deleted
             .iter()
@@ -440,15 +455,15 @@ pub async fn operations_walkthrough() -> Result<()> {
     let mut detached_bytes = bytes.clone();
     detached_bytes.push(b' ');
     let detached = connector
-        .import_file(&manager, 1, &detached_bytes)
+        .import_file(db, &manager, 1, &detached_bytes)
         .await?
         .receipt;
     client.execute("UPDATE people_connector_file_exchanges SET inserted_at=clock_timestamp()-interval '5 days',expires_at=clock_timestamp()-interval '2 days' WHERE tenant_id=1 AND id::text=$1",&[&detached.id]).await?;
     client.execute("UPDATE base_artifacts SET expires_at=created_at+interval '1 microsecond' WHERE tenant_id=1 AND public_id=$1",&[&detached.artifact_id]).await?;
-    connector.remove_connection(&manager, 1).await?;
+    connector.remove_connection(db, &manager, 1).await?;
     require(
         absent
-            .purge(&manager, 1)
+            .purge(db, &manager, 1)
             .await?
             .deleted
             .iter()
@@ -456,24 +471,31 @@ pub async fn operations_walkthrough() -> Result<()> {
         "detached file receipt cleans up without People or a connection",
     )?;
     grants
-        .set_direct(&admin, 1, MANAGE, Some(bilibi_authz::grants::Direct::Deny))
+        .set_direct(
+            db,
+            &admin,
+            1,
+            MANAGE,
+            Some(bilibi_authz::grants::Direct::Deny),
+        )
         .await?;
     require(
         matches!(
-            connector.run_doctor(&manager, 1).await,
+            connector.run_doctor(db, &manager, 1).await,
             Err(ConnectorError::Unauthorized)
         ),
         "revoked grant refuses next check",
     )?;
     require(
         matches!(
-            connector.purge(&manager, 1).await,
+            connector.purge(db, &manager, 1).await,
             Err(ConnectorError::Unauthorized)
         ),
         "revoked grant refuses next purge",
     )?;
     grants
         .set_direct(
+            db,
             &admin,
             1,
             MANAGE,
@@ -493,13 +515,22 @@ pub async fn operations_browser_setup() -> Result<()> {
     bilibi_core::link();
     bilibi_domains::link();
     bilibi_extensions::link();
-    let db = bilibi_database::pool(&std::env::var("DATABASE_URL")?)?;
+    let pool = bilibi_database_pool::pool(&std::env::var("DATABASE_URL")?)?;
+    let mut unit = pool.open();
+    let db = &mut unit;
     let modules = bilibi_module_registry::discover()?;
     let mut services = Services::default();
-    services.provide("bootstrap.database", Arc::new(db.clone()))?;
+    services.provide(
+        "bootstrap.independent",
+        std::sync::Arc::new(pool.independent()),
+    )?;
+    services.provide(
+        "bootstrap.background",
+        std::sync::Arc::new(pool.background()),
+    )?;
     services.provide("bootstrap.composition", Arc::new(bilibi_web::composition()))?;
     services.install(&modules)?;
-    let client = db.get().await?;
+    let client = bilibi_walkthrough_fixture::checking().await?;
     let scope = services
         .get::<Authentication>("base/tenancy.authentication")?
         .authenticate(&**client, 1, 1, "operations-browser-fixture".into())
@@ -548,11 +579,12 @@ pub async fn operations_browser_setup() -> Result<()> {
         )?)
     };
     connector
-        .configure_connection(&scope, 1, NATIVE_PROVIDER_ID)
+        .configure_connection(db, &scope, 1, NATIVE_PROVIDER_ID)
         .await?;
-    connector.set_enabled(&scope, 1, true).await?;
+    connector.set_enabled(db, &scope, 1, true).await?;
     connector
         .put_retention_policy(
+            db,
             &scope,
             1,
             json!({"sync_days":1,"batch_size":1}).as_object().unwrap(),

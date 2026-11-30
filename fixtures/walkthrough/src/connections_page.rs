@@ -38,6 +38,7 @@ fn require(ok: bool, message: &str) -> Result<()> {
     Ok(())
 }
 async fn event(
+    db: &mut bilibi_database::Db,
     page: &mut dyn LiveState<Scope, Error>,
     scope: &Scope,
     payload: Value,
@@ -55,6 +56,7 @@ async fn event(
     let payload = Value::Object(flat);
     Ok(page
         .update(LiveRequest {
+            db,
             scope,
             credential: "connections-proof",
             input: LiveInput::Event(&payload),
@@ -75,7 +77,7 @@ fn sync_key(html: &str) -> Result<String> {
         .ok_or("page key missing")?;
     Ok(key.into())
 }
-async fn notice(services: &Services, secret: &str) -> Result<()> {
+async fn notice(db: &mut bilibi_database::Db, services: &Services, secret: &str) -> Result<()> {
     use bilibi_base::integration::webhooks::{Delivery, WebhookService};
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
@@ -120,12 +122,12 @@ async fn notice(services: &Services, secret: &str) -> Result<()> {
         services.get::<WebhookService>(bilibi_people_connector_connector::WEBHOOK_SERVICE)?;
     let verified = handler
         .0
-        .verify(&delivery)
+        .verify(db, &delivery)
         .await
         .map_err(|_| "notification verification refused")?;
     handler
         .0
-        .handle(&delivery, verified)
+        .handle(db, &delivery, verified)
         .await
         .map_err(|_| "notification receipt refused")?;
     Ok(())
@@ -136,27 +138,37 @@ pub async fn connections_page_walkthrough() -> Result<()> {
     bilibi_core::link();
     bilibi_domains::link();
     bilibi_extensions::link();
-    let db = bilibi_database::pool(&std::env::var("DATABASE_URL")?)?;
+    let pool = bilibi_database_pool::pool(&std::env::var("DATABASE_URL")?)?;
+    let mut unit = pool.open();
+    let db = &mut unit;
     let modules = bilibi_module_registry::discover()?;
-    bilibi_database::migrate(&db, &modules).await?;
-    bilibi_walkthrough_fixture::install(&db).await?;
+    bilibi_database::migrate(db, &modules).await?;
+    bilibi_walkthrough_fixture::install(db).await?;
     let mut services = Services::default();
-    services.provide("bootstrap.database", Arc::new(db.clone()))?;
+    services.provide(
+        "bootstrap.independent",
+        std::sync::Arc::new(pool.independent()),
+    )?;
+    services.provide(
+        "bootstrap.background",
+        std::sync::Arc::new(pool.background()),
+    )?;
     services.provide("bootstrap.composition", Arc::new(bilibi_web::composition()))?;
     services.install(&modules)?;
     services
         .get::<bilibi_base::step_up::StepUp>(bilibi_base::step_up::SERVICE)?
         .set_enforced(false);
-    let client = db.get().await?;
+    let client = bilibi_walkthrough_fixture::checking().await?;
     let auth = services.get::<Authentication>("base/tenancy.authentication")?;
     let admin = auth
         .authenticate(&**client, 1, 4, "connections-proof".into())
         .await?;
     let grants = services.get::<Grants>("base/authz.grants")?;
-    grants.reconcile().await?;
+    grants.reconcile(db).await?;
     for key in [VIEW, MANAGE] {
         grants
             .set_direct(
+                db,
                 &admin,
                 1,
                 key,
@@ -168,6 +180,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
     }
     grants
         .set_direct(
+            db,
             &admin,
             2,
             VIEW,
@@ -179,6 +192,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
     // The viewer has no company affiliation in the Platform fixture.
     grants
         .set_direct(
+            db,
             &admin,
             2,
             "admin.company.tenant-wide.manage",
@@ -201,6 +215,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
     let mut page = pages
         .0
         .mount(PageRequest {
+            db,
             operation: "connections",
             scope: Some(&manager),
             path: &path,
@@ -211,6 +226,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         .await?
         .ok_or("no live state")?;
     let configured = event(
+        db,
         page.as_mut(),
         &manager,
         json!({"type":"configure", "provider_id":"people.native"}),
@@ -228,7 +244,13 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         configured.html.contains("Showing 1 to 10 of 62 results"),
         "company table is bounded to ten rows",
     )?;
-    let second_page = event(page.as_mut(), &manager, json!({"type":"page", "page":"2"})).await?;
+    let second_page = event(
+        db,
+        page.as_mut(),
+        &manager,
+        json!({"type":"page", "page":"2"}),
+    )
+    .await?;
     require(
         second_page.query.get("page").is_some_and(|v| v == "2")
             && second_page
@@ -238,8 +260,15 @@ pub async fn connections_page_walkthrough() -> Result<()> {
             && second_page.html.contains("Showing 11 to 20 of 62 results"),
         "paging preserves the selected company and address",
     )?;
-    event(page.as_mut(), &manager, json!({"type":"page", "page":"1"})).await?;
+    event(
+        db,
+        page.as_mut(),
+        &manager,
+        json!({"type":"page", "page":"1"}),
+    )
+    .await?;
     let enabled = event(
+        db,
         page.as_mut(),
         &manager,
         json!({"type":"set_enabled", "enabled":"true"}),
@@ -251,6 +280,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
     )?;
     let key = sync_key(&enabled.html)?;
     let synced = event(
+        db,
         page.as_mut(),
         &manager,
         json!({"type":"synchronise", "key":key}),
@@ -267,6 +297,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         "open issues table shows rejected fact",
     )?;
     let replay = event(
+        db,
         page.as_mut(),
         &manager,
         json!({"type":"synchronise", "key":key}),
@@ -285,6 +316,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         .get(0);
     require(count == 1, "replayed click creates only one run")?;
     let full = event(
+        db,
         page.as_mut(),
         &manager,
         json!({"type":"synchronise", "key":key, "full":"true"}),
@@ -295,6 +327,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         "full read uses its own key suffix",
     )?;
     let forged = event(
+        db,
         page.as_mut(),
         &manager,
         json!({"type":"synchronise", "key":"unissued"}),
@@ -304,8 +337,9 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         forged.html.contains("Enter a request key"),
         "unissued sync key refuses",
     )?;
-    let issue = connector.sync_summary(&manager, 1).await?.open_issues[0].id;
+    let issue = connector.sync_summary(db, &manager, 1).await?.open_issues[0].id;
     let resolved = event(
+        db,
         page.as_mut(),
         &manager,
         json!({"type":"resolve_issue", "id":issue.to_string()}),
@@ -316,37 +350,46 @@ pub async fn connections_page_walkthrough() -> Result<()> {
             && resolved.html.contains("No open issues."),
         "mark resolved refreshes issue list",
     )?;
-    let invalid = event(page.as_mut(), &manager, json!({"type":"save_policy", "policy":{"page_limit":"0", "max_age_minutes":"5", "run_timeout_minutes":"1"}})).await?;
+    let invalid = event(db, page.as_mut(), &manager, json!({"type":"save_policy", "policy":{"page_limit":"0", "max_age_minutes":"5", "run_timeout_minutes":"1"}})).await?;
     require(
         invalid
             .html
             .contains("Enter whole numbers within the ranges shown."),
         "invalid policy refuses visibly",
     )?;
-    event(page.as_mut(), &manager, json!({"type":"save_policy", "policy":{"page_limit":"100", "max_age_minutes":"60", "run_timeout_minutes":"5"}})).await?;
+    event(db, page.as_mut(), &manager, json!({"type":"save_policy", "policy":{"page_limit":"100", "max_age_minutes":"60", "run_timeout_minutes":"5"}})).await?;
     require(
-        connector.sync_summary(&manager, 1).await?.policy.page_limit == 100,
+        connector
+            .sync_summary(db, &manager, 1)
+            .await?
+            .policy
+            .page_limit
+            == 100,
         "policy saved through page",
     )?;
     let secret = uuid::Uuid::new_v4().simple().to_string().repeat(128);
-    let webhook = event(page.as_mut(), &manager, json!({"type":"save_webhook", "webhook":{"enabled":"true", "password":secret, "max_skew_seconds":"300"}})).await?;
+    let webhook = event(db, page.as_mut(), &manager, json!({"type":"save_webhook", "webhook":{"enabled":"true", "password":secret, "max_skew_seconds":"300"}})).await?;
     require(
         webhook.html.contains("Webhook settings saved.") && !webhook.html.contains(&secret),
         "webhook secret stored without HTML exposure",
     )?;
-    event(page.as_mut(), &manager, json!({"type":"save_webhook", "webhook":{"enabled":"true", "password":"••••••••", "max_skew_seconds":"301"}})).await?;
+    event(db, page.as_mut(), &manager, json!({"type":"save_webhook", "webhook":{"enabled":"true", "password":"••••••••", "max_skew_seconds":"301"}})).await?;
     require(
-        connector.webhook_summary(&manager, 1).await?.secret_stored,
+        connector
+            .webhook_summary(db, &manager, 1)
+            .await?
+            .secret_stored,
         "masked secret keeps ciphertext",
     )?;
-    notice(&services, &secret).await?;
+    notice(db, &services, &secret).await?;
     let received = connector
-        .webhook_summary(&manager, 1)
+        .webhook_summary(db, &manager, 1)
         .await?
         .last_received_at
         .ok_or("receipt missing")?;
     let refreshed = page
         .update(LiveRequest {
+            db,
             scope: &manager,
             credential: "connections-proof",
             input: LiveInput::Refresh,
@@ -356,28 +399,46 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         refreshed.html.contains(&received.to_string()),
         "last signed receipt renders through the page clock",
     )?;
-    let unconfirmed = event(page.as_mut(), &manager, json!({"type":"remove"})).await?;
+    let unconfirmed = event(db, page.as_mut(), &manager, json!({"type":"remove"})).await?;
     require(
         unconfirmed
             .html
             .contains("Someone else changed this connection."),
         "remove requires server-held confirmation",
     )?;
-    let requested = event(page.as_mut(), &manager, json!({"type":"request_remove"})).await?;
+    let requested = event(
+        db,
+        page.as_mut(),
+        &manager,
+        json!({"type":"request_remove"}),
+    )
+    .await?;
     require(
         requested.html.contains("people-connections-remove-confirm"),
         "remove opens ConfirmDialog",
     )?;
-    event(page.as_mut(), &manager, json!({"type":"cancel_remove"})).await?;
+    event(db, page.as_mut(), &manager, json!({"type":"cancel_remove"})).await?;
     require(
-        connector.status(&manager, 1).await?.state == ConnectionState::Enabled,
+        connector.status(db, &manager, 1).await?.state == ConnectionState::Enabled,
         "cancel leaves connection intact",
     )?;
-    event(page.as_mut(), &manager, json!({"type":"request_remove"})).await?;
+    event(
+        db,
+        page.as_mut(),
+        &manager,
+        json!({"type":"request_remove"}),
+    )
+    .await?;
     grants
-        .set_direct(&admin, 1, MANAGE, Some(bilibi_authz::grants::Direct::Deny))
+        .set_direct(
+            db,
+            &admin,
+            1,
+            MANAGE,
+            Some(bilibi_authz::grants::Direct::Deny),
+        )
         .await?;
-    let denied = event(page.as_mut(), &manager, json!({"type":"remove"})).await?;
+    let denied = event(db, page.as_mut(), &manager, json!({"type":"remove"})).await?;
     require(
         denied
             .html
@@ -386,11 +447,12 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         "revoked grant refuses stale confirmed removal",
     )?;
     require(
-        connector.status(&manager, 1).await?.state == ConnectionState::Enabled,
+        connector.status(db, &manager, 1).await?.state == ConnectionState::Enabled,
         "revoked write makes no mutation",
     )?;
     grants
         .set_direct(
+            db,
             &admin,
             1,
             MANAGE,
@@ -402,6 +464,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
     let viewer_html = pages
         .0
         .render(PageRequest {
+            db,
             operation: "connections",
             scope: Some(&viewer),
             path: &path,
@@ -417,28 +480,36 @@ pub async fn connections_page_walkthrough() -> Result<()> {
             && !viewer_html.contains("people-connections-remove\""),
         "viewer sees facts with write controls withheld",
     )?;
-    event(page.as_mut(), &manager, json!({"type":"request_remove"})).await?;
-    let removed = event(page.as_mut(), &manager, json!({"type":"remove"})).await?;
+    event(
+        db,
+        page.as_mut(),
+        &manager,
+        json!({"type":"request_remove"}),
+    )
+    .await?;
+    let removed = event(db, page.as_mut(), &manager, json!({"type":"remove"})).await?;
     require(
         removed.html.contains("Connection removed.")
-            && connector.status(&manager, 1).await?.state == ConnectionState::Disconnected,
+            && connector.status(db, &manager, 1).await?.state == ConnectionState::Disconnected,
         "confirmed removal deletes connection",
     )?;
     // Leave an enabled connection and open issue for the browser proof.
     event(
+        db,
         page.as_mut(),
         &manager,
         json!({"type":"configure", "provider_id":"people.native"}),
     )
     .await?;
     event(
+        db,
         page.as_mut(),
         &manager,
         json!({"type":"set_enabled", "enabled":"true"}),
     )
     .await?;
-    event(page.as_mut(), &manager, json!({"type":"save_webhook", "webhook":{"enabled":"true", "password":secret, "max_skew_seconds":"300"}})).await?;
-    notice(&services, &secret).await?;
+    event(db, page.as_mut(), &manager, json!({"type":"save_webhook", "webhook":{"enabled":"true", "password":secret, "max_skew_seconds":"300"}})).await?;
+    notice(db, &services, &secret).await?;
     println!("KC2 page walkthrough complete");
     Ok(())
 }

@@ -3,6 +3,7 @@ use crate::{
     sync_store::{self as store, Table},
     *,
 };
+use bilibi_database::Db;
 use bilibi_database::MutationTransaction;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -129,31 +130,40 @@ impl Connector {
     /// Runs a complete pass. Replay returns the recorded run without another adapter read.
     pub async fn synchronise(
         &self,
+        db: &mut bilibi_database::Db,
         scope: &Scope,
         platform_company_id: i64,
         idempotency_key: &str,
         options: SyncOptions,
     ) -> Result<SyncRun> {
-        self.synchronise_connection(scope, platform_company_id, idempotency_key, options, None)
-            .await
+        self.synchronise_connection(
+            db,
+            scope,
+            platform_company_id,
+            idempotency_key,
+            options,
+            None,
+        )
+        .await
     }
     // A recovery reservation must match the connection that held its restored
     // generation, even if removal/recreation races the artifact workflow.
     pub(crate) async fn synchronise_connection(
         &self,
+        db: &mut Db,
         scope: &Scope,
         platform_company_id: i64,
         idempotency_key: &str,
         options: SyncOptions,
         expected_connection: Option<i64>,
     ) -> Result<SyncRun> {
-        let mut client = self.db.get().await.map_err(Error::from)?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         let company = authorize(&**client, scope, platform_company_id).await?;
         if !key_valid(idempotency_key) {
             return Err(ConnectorError::InvalidIdempotencyKey);
         }
         let mut tx = self
-            .begin(&mut client, scope, "people-connector.synchronise")
+            .begin(client, scope, "people-connector.synchronise")
             .await?;
         require_writable(&tx, scope, company).await?;
         let current =
@@ -231,6 +241,7 @@ impl Connector {
         let stamp = connection_stamp(tx.sql(), &c).await?;
         let run: SyncRun = store::decode(raw)?;
         tx.commit().await?;
+        db.release();
         let authorization = PortAuthorization {
             scope,
             platform_company_id: company,
@@ -241,7 +252,7 @@ impl Connector {
             direction: Direction::Read,
         };
         let context = PortContext {
-            client: (&client).into(),
+            db,
             ports: &self.ports,
         };
         let outcome = match tokio::time::timeout(
@@ -261,22 +272,20 @@ impl Connector {
             Ok(v) => v,
             Err(_) => Outcome::Unknown,
         };
-        // Release the read connection before acquiring the finish transaction;
-        // simultaneous passes across companies must not exhaust the pool.
-        drop(client);
-        self.finish_sync(scope, c, stamp, run, cp, provider, outcome)
+        self.finish_sync(db, scope, c, stamp, run, cp, provider, outcome)
             .await
     }
     /// Inspects gates only. Adapters are never returned to callers, including declared reads.
     pub async fn request_port(
         &self,
+        db: &bilibi_database::Db,
         scope: &Scope,
         company: i64,
         provider: &str,
         capability: &str,
         direction: Direction,
     ) -> Result<()> {
-        let status = self.status(scope, company).await?;
+        let status = self.status(db, scope, company).await?;
         self.registry.permit(provider, capability, direction)?;
         if status.state == ConnectionState::Enabled
             && status.provider_id.as_deref() == Some(provider)
@@ -289,11 +298,12 @@ impl Connector {
     /// Current, stale or unavailable directory projection, under Workforce's read policy.
     pub async fn workforce(
         &self,
+        db: &Db,
         scope: &Scope,
         company: i64,
     ) -> Result<ReadResult<Vec<WorkforceRecord>>> {
-        let client = self.db.get().await.map_err(Error::from)?;
-        let status = self.status_on(&client, scope, company).await?;
+        let client = db.get().await.map_err(Error::from)?;
+        let status = self.status_on(client, scope, company).await?;
         let c =
             connections::find(&**client, scope.tenant(), status.platform_company_id, false).await?;
         let cp = match &c {
@@ -326,9 +336,9 @@ impl Connector {
         };
         Ok(Read { value, freshness })
     }
-    pub async fn sync_summary(&self, scope: &Scope, company: i64) -> Result<SyncSummary> {
-        let client = self.db.get().await.map_err(Error::from)?;
-        let status = self.status_on(&client, scope, company).await?;
+    pub async fn sync_summary(&self, db: &Db, scope: &Scope, company: i64) -> Result<SyncSummary> {
+        let client = db.get().await.map_err(Error::from)?;
+        let status = self.status_on(client, scope, company).await?;
         let policy = self
             .sync_policy(&**client, scope, status.platform_company_id)
             .await?;
@@ -357,11 +367,17 @@ impl Connector {
             policy,
         })
     }
-    pub async fn resolve_issue(&self, scope: &Scope, company: i64, issue_id: i64) -> Result<()> {
-        let mut client = self.db.get().await.map_err(Error::from)?;
+    pub async fn resolve_issue(
+        &self,
+        db: &mut Db,
+        scope: &Scope,
+        company: i64,
+        issue_id: i64,
+    ) -> Result<()> {
+        let client = db.get_mut().await.map_err(Error::from)?;
         let company = authorize(&**client, scope, company).await?;
         let mut tx = self
-            .begin(&mut client, scope, "people-connector.resolve_issue")
+            .begin(client, scope, "people-connector.resolve_issue")
             .await?;
         require_writable(&tx, scope, company).await?;
         let current =
@@ -378,11 +394,12 @@ impl Connector {
     }
     pub async fn put_sync_policy(
         &self,
+        db: &mut Db,
         scope: &Scope,
         company: i64,
         update: SyncPolicyUpdate,
     ) -> Result<SyncPolicy> {
-        let mut client = self.db.get().await.map_err(Error::from)?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         let company = authorize(&**client, scope, company).await?;
         let values = [
             update.page_limit,
@@ -395,7 +412,7 @@ impl Connector {
             }
         }
         let mut tx = self
-            .begin(&mut client, scope, "people-connector.put_sync_policy")
+            .begin(client, scope, "people-connector.put_sync_policy")
             .await?;
         require_writable(&tx, scope, company).await?;
         Status::from_workforce(people::company(&self.ports, &tx, scope, company).await?)?;
@@ -420,6 +437,7 @@ impl Connector {
     }
     async fn finish_sync(
         &self,
+        db: &mut Db,
         scope: &Scope,
         original: Connection,
         stamp: String,
@@ -428,9 +446,9 @@ impl Connector {
         provider: &Provider,
         outcome: Outcome,
     ) -> Result<SyncRun> {
-        let mut client = self.db.get().await.map_err(Error::from)?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         let mut tx = self
-            .begin(&mut client, scope, "people-connector.synchronise")
+            .begin(client, scope, "people-connector.synchronise")
             .await?;
         require_writable(&tx, scope, original.platform_company_id).await?;
         let c = connections::find(tx.sql(), scope.tenant(), original.platform_company_id, true)

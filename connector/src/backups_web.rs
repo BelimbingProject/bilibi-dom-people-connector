@@ -41,7 +41,6 @@ pub(crate) fn pages_service(
 #[derive(Clone)]
 struct Pages {
     connector: Arc<Connector>,
-    db: Db,
     display: Arc<DisplayPolicy>,
     locales: Arc<bilibi_locale::Locales>,
     settings: Arc<bilibi_settings::Settings>,
@@ -50,7 +49,6 @@ impl Pages {
     fn new(services: &Services) -> bilibi_module_registry::Result<Self> {
         Ok(Self {
             connector: services.get(crate::SERVICE)?,
-            db: services.get::<Db>("base/database.pool")?.as_ref().clone(),
             display: services.get("base/datetime.display")?,
             locales: services.get("base/locale.locales")?,
             settings: services.get("base/settings.store")?,
@@ -84,7 +82,12 @@ fn columns(id: &str, fields: &[(&str, &str)]) -> Result<ListColumns> {
     .map_err(|_| Error::Internal)
 }
 impl State {
-    async fn new(pages: Pages, scope: &Scope, query: &HashMap<String, String>) -> Result<Self> {
+    async fn new(
+        db: &bilibi_database::Db,
+        pages: Pages,
+        scope: &Scope,
+        query: &HashMap<String, String>,
+    ) -> Result<Self> {
         let mut state = Self {
             pages,
             company: None,
@@ -127,11 +130,16 @@ impl State {
             commits: CommitStates::default(),
             instance_banner: Html::EMPTY,
         };
-        state.select(scope, query).await?;
+        state.select(db, scope, query).await?;
         Ok(state)
     }
-    async fn select(&mut self, scope: &Scope, query: &HashMap<String, String>) -> Result<()> {
-        let client = self.pages.db.get().await.map_err(Error::from)?;
+    async fn select(
+        &mut self,
+        db: &Db,
+        scope: &Scope,
+        query: &HashMap<String, String>,
+    ) -> Result<()> {
+        let client = db.get().await.map_err(Error::from)?;
         self.companies = bilibi_company::Directory
             .reachable(&**client, scope)
             .await?;
@@ -166,17 +174,16 @@ impl State {
         self.preview = None;
         self.confirming = false;
         self.commits = CommitStates::default();
-        drop(client);
-        self.refresh(scope).await;
+        self.refresh(db, scope).await;
         Ok(())
     }
-    async fn refresh(&mut self, scope: &Scope) {
+    async fn refresh(&mut self, db: &bilibi_database::Db, scope: &Scope) {
         self.summary = match self.company {
             Some(company) => self
                 .pages
                 .connector
                 .backups()
-                .summary(scope, company)
+                .summary(db, scope, company)
                 .await
                 .ok(),
             None => None,
@@ -188,7 +195,7 @@ impl State {
             Err(e) => (message_for(&e), StatusKind::Error),
         });
     }
-    async fn event(&mut self, scope: &Scope, payload: &Value) -> Result<()> {
+    async fn event(&mut self, db: &mut Db, scope: &Scope, payload: &Value) -> Result<()> {
         let event = payload["type"].as_str().unwrap_or("");
         match event {
             "clear-flash" => {
@@ -209,6 +216,7 @@ impl State {
             }
             "select_company" => {
                 self.select(
+                    db,
                     scope,
                     &params::string_values_checked(payload, params::FIELD_LIMIT)
                         .map_err(bilibi_database::Error::refused)?,
@@ -240,7 +248,7 @@ impl State {
             self.flash = Some(("Select a company you may manage.".into(), StatusKind::Error));
             return Ok(());
         };
-        let client = self.pages.db.get().await.map_err(Error::from)?;
+        let client = db.get().await.map_err(Error::from)?;
         if crate::authorize(&**client, scope, company).await.is_err() {
             self.preview = None;
             self.confirming = false;
@@ -257,7 +265,6 @@ impl State {
                     .banner("people-backups-instance", "mb-3")
                     .map_err(|_| Error::Internal)?;
         }
-        drop(client);
         let values = params::string_values_checked(payload, params::FIELD_LIMIT)
             .map_err(bilibi_database::Error::refused)?;
         match event {
@@ -287,7 +294,7 @@ impl State {
                         self.pages
                             .connector
                             .backups()
-                            .configure(scope, company, update)
+                            .configure(db, scope, company, update)
                             .await
                     }
                     None => Err(ConnectorError::InvalidBackupPolicy),
@@ -303,7 +310,12 @@ impl State {
                 );
             }
             "backup" => {
-                let result = self.pages.connector.backups().create(scope, company).await;
+                let result = self
+                    .pages
+                    .connector
+                    .backups()
+                    .create(db, scope, company)
+                    .await;
                 self.outcome(result, "Backup stored privately.");
             }
             "preview" => {
@@ -314,7 +326,7 @@ impl State {
                         .pages
                         .connector
                         .backups()
-                        .preview(scope, company, id)
+                        .preview(db, scope, company, id)
                         .await
                     {
                         Ok(p) => {
@@ -336,7 +348,7 @@ impl State {
                         .pages
                         .connector
                         .backups()
-                        .restore(scope, company, &p.id, &p.token, true)
+                        .restore(db, scope, company, &p.id, &p.token, true)
                         .await;
                     self.outcome(result,"Backup restored. Re-enter secrets on People connections before enabling webhook intake.");
                 }
@@ -347,7 +359,7 @@ impl State {
                         .pages
                         .connector
                         .backups()
-                        .recover(scope, company, id)
+                        .recover(db, scope, company, id)
                         .await;
                     match result {Ok(run) if run.state==crate::RunState::Succeeded=>self.outcome(Ok(run),"Recovery synchronisation completed."),Ok(_)=>self.flash=Some(("Recovery did not complete. Review connection health and sync outcomes.".into(),StatusKind::Error)),Err(e)=>self.outcome::<()>(Err(e),"")}
                 }
@@ -357,7 +369,7 @@ impl State {
                     .pages
                     .connector
                     .backups()
-                    .purge_expired(scope, company)
+                    .purge_expired(db, scope, company)
                     .await;
                 match result {Ok(r) if !r.errors.is_empty()=>self.flash=Some(("Some backups could not be removed. Review private storage settings and retry.".into(),StatusKind::Error)),r=>self.outcome(r,"Expired backup cleanup completed.")}
             }
@@ -367,14 +379,14 @@ impl State {
                         .pages
                         .connector
                         .backups()
-                        .retry_purge(scope, company, id)
+                        .retry_purge(db, scope, company, id)
                         .await;
                     self.outcome(result, "Held backup removed.");
                 }
             }
             _ => {}
         }
-        self.refresh(scope).await;
+        self.refresh(db, scope).await;
         Ok(())
     }
     fn instant(&self, value: Option<&str>) -> Cell {
@@ -765,6 +777,7 @@ impl Page<Scope, Error> for Pages {
     fn render<'a>(&'a self, request: PageRequest<'a, Scope>) -> PageFuture<'a, Error> {
         Box::pin(async move {
             let state = State::new(
+                request.db,
                 self.clone(),
                 request.scope.ok_or(Error::Unauthorized)?,
                 request.query,
@@ -781,6 +794,7 @@ impl Page<Scope, Error> for Pages {
         Box::pin(async move {
             Ok(Some(Box::new(
                 State::new(
+                    request.db,
                     self.clone(),
                     request.scope.ok_or(Error::Unauthorized)?,
                     request.query,
@@ -794,9 +808,9 @@ impl LiveState<Scope, Error> for State {
     fn update<'a>(&'a mut self, request: LiveRequest<'a, Scope>) -> LiveFuture<'a, Error> {
         Box::pin(async move {
             match request.input {
-                LiveInput::Event(payload) => self.event(request.scope, payload).await?,
-                LiveInput::Params(query) => self.select(request.scope, query).await?,
-                LiveInput::Refresh => self.refresh(request.scope).await,
+                LiveInput::Event(payload) => self.event(request.db, request.scope, payload).await?,
+                LiveInput::Params(query) => self.select(request.db, request.scope, query).await?,
+                LiveInput::Refresh => self.refresh(request.db, request.scope).await,
             }
             Ok(LiveBody {
                 html: self.render()?,

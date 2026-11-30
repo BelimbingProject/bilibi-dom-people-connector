@@ -6,7 +6,7 @@ use crate::{
     Connector, ConnectorError, Result, Status, NATIVE_PROVIDER_ID,
 };
 use bilibi_audit::{record_action, Attribution};
-use bilibi_database::{Context, Error, Principal};
+use bilibi_database::{Context, Db, Error, Principal};
 use bilibi_integration::webhooks::{Delivery, Refused, Verified, WebhookFuture, WebhookHandler};
 use bilibi_tenancy::Scope;
 use hmac::{Hmac, KeyInit, Mac};
@@ -44,11 +44,12 @@ impl Connector {
     /// Follows status's Workforce read policy and exposes no secret value.
     pub async fn webhook_summary(
         &self,
+        db: &Db,
         scope: &Scope,
         platform_company_id: i64,
     ) -> Result<WebhookSummary> {
-        let client = self.db.get().await.map_err(Error::from)?;
-        self.status_on(&client, scope, platform_company_id).await?;
+        let client = db.get().await.map_err(Error::from)?;
+        self.status_on(client, scope, platform_company_id).await?;
         let connection =
             connections::find(&**client, scope.tenant(), platform_company_id, false).await?;
         self.webhook_summary_on(&**client, connection.as_ref())
@@ -60,11 +61,12 @@ impl Connector {
     /// verification has no account Scope with which to resolve those overrides.
     pub async fn put_webhook_settings(
         &self,
+        db: &mut Db,
         scope: &Scope,
         platform_company_id: i64,
         update: WebhookSettingsUpdate,
     ) -> Result<WebhookSummary> {
-        let mut client = self.db.get().await.map_err(Error::from)?;
+        let client = db.get_mut().await.map_err(Error::from)?;
         let company = authorize(&**client, scope, platform_company_id).await?;
         if update
             .max_skew_seconds
@@ -77,7 +79,7 @@ impl Connector {
             return Err(ConnectorError::InvalidWebhookSettings);
         }
         let mut tx = self
-            .begin(&mut client, scope, "people-connector.put_webhook_settings")
+            .begin(client, scope, "people-connector.put_webhook_settings")
             .await?;
         require_writable(&tx, scope, company).await?;
         let (connection, _) = self.connection_provider(tx.sql(), scope, company).await?;
@@ -206,10 +208,10 @@ struct Claim {
 }
 
 impl WebhookHandler for Connector {
-    fn verify<'a>(&'a self, delivery: &'a Delivery<'a>) -> WebhookFuture<'a, Verified> {
+    fn verify<'a>(&'a self, db: &'a Db, delivery: &'a Delivery<'a>) -> WebhookFuture<'a, Verified> {
         Box::pin(async move {
             let fields = Fields::parse(delivery)?;
-            let client = self.db.get().await.map_err(|_| Refused)?;
+            let client = db.get().await.map_err(|_| Refused)?;
             require_tenant(&**client, fields.tenant, false).await?;
             bilibi_company::require_writable_in(&**client, fields.tenant, fields.company, false)
                 .await
@@ -230,6 +232,7 @@ impl WebhookHandler for Connector {
 
     fn handle<'a>(
         &'a self,
+        db: &'a mut Db,
         delivery: &'a Delivery<'a>,
         verified: Verified,
     ) -> WebhookFuture<'a, ()> {
@@ -239,7 +242,7 @@ impl WebhookHandler for Connector {
             if fields.tenant != claim.tenant || fields.company != claim.company {
                 return Err(Refused);
             }
-            let mut client = self.db.get().await.map_err(|_| Refused)?;
+            let client = db.get_mut().await.map_err(|_| Refused)?;
             let context = Context {
                 tenant: fields.tenant,
                 actor: Principal {
@@ -258,7 +261,7 @@ impl WebhookHandler for Connector {
             };
             let mut tx = self
                 .mutations
-                .begin(&mut client, context)
+                .begin(client, context)
                 .await
                 .map_err(|_| Refused)?;
             require_tenant(tx.sql(), fields.tenant, true).await?;

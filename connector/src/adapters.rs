@@ -14,8 +14,9 @@
 //! enabled connection still gate every port call.
 use crate::contracts::Direction;
 use crate::MODULE;
+use bilibi_database::Db;
 use bilibi_module_registry::{Catalog, Consumer, Entry, Module, RegistryError, Result};
-use bilibi_ports::{PortClient, Ports};
+use bilibi_ports::Ports;
 use bilibi_tenancy::Scope;
 use jiff::Timestamp;
 use serde_json::Value;
@@ -130,11 +131,11 @@ pub type ReadFuture<'a> =
     Pin<Box<dyn Future<Output = std::result::Result<Page, ReadRefusal>> + Send + 'a>>;
 
 /// Services borrowed from the Connector for one adapter call. The native
-/// adapter calls the People directory through `ports` on `client`, preserving
-/// the caller's transaction without keeping a global service or database pool.
+/// adapter uses the caller's database unit when reading the People directory.
+/// An adapter that reads from an external service leaves the unit idle.
 #[derive(Clone, Copy)]
 pub struct PortContext<'a> {
-    pub client: PortClient<'a>,
+    pub db: &'a Db,
     pub ports: &'a Ports,
 }
 
