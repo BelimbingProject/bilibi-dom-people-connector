@@ -326,7 +326,7 @@ impl Connector {
             kind: "directory-file".into(),
         };
         let artifact = match documents
-            .put(client, reference, bytes, "application/json")
+            .put(db, reference, bytes, "application/json")
             .await
         {
             Ok(artifact) => artifact,
@@ -336,6 +336,7 @@ impl Connector {
             }
         };
         let publication = async {
+            let client = db.get_mut().await.map_err(Error::from)?;
             let mut tx = self
                 .begin(
                     client,
@@ -387,15 +388,18 @@ impl Connector {
         .await;
         if publication.is_err() {
             // Never remove bytes after an ambiguous publication commit. Read the durable receipt first.
-            let stored = store::fetch(
-                &**client,
-                scope.tenant(),
-                company,
-                pending["id"].as_str().unwrap(),
-            )
-            .await?;
+            let stored = {
+                let client = db.get().await.map_err(Error::from)?;
+                store::fetch(
+                    &**client,
+                    scope.tenant(),
+                    company,
+                    pending["id"].as_str().unwrap(),
+                )
+                .await?
+            };
             if stored["artifact_id"] != artifact.id {
-                documents.delete(client, &artifact.id).await?;
+                documents.delete(db, &artifact.id).await?;
                 self.fail_file(db, scope, &pending).await?;
             }
         }
@@ -431,9 +435,11 @@ impl Connector {
         company: i64,
         id: &str,
     ) -> Result<bilibi_artifacts::Document> {
-        let client = db.get_mut().await.map_err(Error::from)?;
-        authorize(&**client, scope, company).await?;
-        let row = store::fetch(&**client, scope.tenant(), company, id).await?;
+        let row = {
+            let client = db.get().await.map_err(Error::from)?;
+            authorize(&**client, scope, company).await?;
+            store::fetch(&**client, scope.tenant(), company, id).await?
+        };
         if !readable(&row) {
             return Err(ConnectorError::NotFound);
         }
@@ -442,7 +448,7 @@ impl Connector {
             .artifacts
             .for_owner(scope, OrganisationId::new(company)?, &owner)
             .read(
-                client,
+                db,
                 row["artifact_id"]
                     .as_str()
                     .ok_or(ConnectorError::NotFound)?,
@@ -456,12 +462,14 @@ impl Connector {
         company: i64,
         artifact: &str,
     ) -> Result<()> {
-        let client = db.get_mut().await.map_err(Error::from)?;
-        authorize(&**client, scope, company).await?;
+        {
+            let client = db.get().await.map_err(Error::from)?;
+            authorize(&**client, scope, company).await?;
+        }
         let owner = self.file_owner();
         self.artifacts
             .for_owner(scope, OrganisationId::new(company)?, &owner)
-            .delete(client, artifact)
+            .delete(db, artifact)
             .await
             .map_err(|_| ConnectorError::ArtifactCleanupFailed)
     }
@@ -471,13 +479,15 @@ impl Connector {
         scope: &Scope,
         company: i64,
     ) -> Result<bilibi_artifacts::Recovery> {
-        let client = db.get_mut().await.map_err(Error::from)?;
-        authorize(&**client, scope, company).await?;
+        {
+            let client = db.get().await.map_err(Error::from)?;
+            authorize(&**client, scope, company).await?;
+        }
         let owner = self.file_owner();
         Ok(self
             .artifacts
             .for_owner(scope, OrganisationId::new(company)?, &owner)
-            .purge_expired(client)
+            .purge_expired(db)
             .await?)
     }
 }

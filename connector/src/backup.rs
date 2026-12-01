@@ -394,7 +394,7 @@ impl Backup<'_> {
                 .for_owner(scope, OrganisationId::new(company)?, &owner);
         let artifact = match documents
             .put(
-                client,
+                db,
                 Reference {
                     subject: id.clone(),
                     kind: "connection-backup".into(),
@@ -411,6 +411,7 @@ impl Backup<'_> {
             }
         };
         let publication = async {
+            let client = db.get_mut().await.map_err(Error::from)?;
             let mut tx = self
                 .connector
                 .begin(client, scope, "people-connector.backup.created")
@@ -440,9 +441,12 @@ impl Backup<'_> {
         }
         .await;
         if publication.is_err() {
-            let stored = store::fetch(&**client, scope.tenant(), company, &id, false).await?;
+            let stored = {
+                let client = db.get().await.map_err(Error::from)?;
+                store::fetch(&**client, scope.tenant(), company, &id, false).await?
+            };
             if stored["artifact_id"] != artifact.id {
-                documents.delete(client, &artifact.id).await?;
+                documents.delete(db, &artifact.id).await?;
                 self.fail(db, scope, company, &id).await?;
             }
         }
@@ -467,16 +471,18 @@ impl Backup<'_> {
         Ok(())
     }
     async fn read(&self, db: &mut Db, scope: &Scope, company: i64, id: &str) -> Result<Value> {
-        let client = db.get_mut().await.map_err(Error::from)?;
-        authorize(&**client, scope, company).await?;
-        let row = store::fetch(&**client, scope.tenant(), company, id, false).await?;
+        let row = {
+            let client = db.get().await.map_err(Error::from)?;
+            authorize(&**client, scope, company).await?;
+            store::fetch(&**client, scope.tenant(), company, id, false).await?
+        };
         readable(&row)?;
         let document = self
             .connector
             .artifacts
             .for_owner(scope, OrganisationId::new(company)?, &BackupOwner)
             .read(
-                client,
+                db,
                 row["artifact_id"]
                     .as_str()
                     .ok_or(ConnectorError::InvalidBackup)?,
@@ -859,12 +865,13 @@ impl Backup<'_> {
             .artifacts
             .for_owner(scope, OrganisationId::new(company)?, &BackupOwner)
             .delete(
-                client,
+                db,
                 row["artifact_id"]
                     .as_str()
                     .ok_or(ConnectorError::InvalidBackup)?,
             )
             .await;
+        let client = db.get_mut().await.map_err(Error::from)?;
         let mut tx = self
             .connector
             .begin(client, scope, "people-connector.backup.purge_outcome")
