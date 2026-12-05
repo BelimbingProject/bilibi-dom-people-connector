@@ -136,3 +136,10 @@ CI warns about a Rust file over 800 lines that is new or got longer in your pull
 - Run `python3 scripts/file-length-ratchet.py` to see the list locally; it compares your branch with `origin/main`.
 - Files under `fixtures/`, `examples/`, `migrations/` and `generated/` are skipped.
 - CI runs it as `.github/workflows/file-length.yml`; editing the body re-runs it. The same script is copied unchanged from the Bilibi Platform into every Bilibi repository.
+
+## Rerunning failed PR jobs
+
+The author of an open pull request can comment `/rerun-failed RUN_ID`, replacing
+`RUN_ID` with the number in the failed workflow run's URL. The run must be a
+pull-request workflow for the PR's current head; GitHub limits reruns to 30 days.
+The command reruns the failed jobs and their dependent jobs.
