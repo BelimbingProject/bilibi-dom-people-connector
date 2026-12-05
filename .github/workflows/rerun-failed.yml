@@ -1,0 +1,71 @@
+name: Rerun failed PR jobs
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  actions: write
+  issues: write
+  pull-requests: read
+
+jobs:
+  rerun:
+    if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/rerun-failed')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const { issue, comment } = context.payload;
+            const reply = body => github.rest.issues.createComment({
+              ...context.repo, issue_number: issue.number, body,
+            });
+            try {
+              const { data: pr } = await github.rest.pulls.get({
+                ...context.repo, pull_number: issue.number,
+              });
+              if (comment.user.id !== pr.user.id) return;
+              const match = /^\/rerun-failed\s+([0-9]+)\s*$/.exec(comment.body);
+              if (!match) throw new Error('Use `/rerun-failed RUN_ID`, using the numeric ID from the workflow run URL.');
+              if (pr.state !== 'open' || !pr.head.repo) throw new Error('The pull request must be open and its head repository must exist.');
+              const runId = Number(match[1]);
+              if (!Number.isSafeInteger(runId) || runId <= 0) throw new Error('Invalid workflow run ID.');
+              const { data: run } = await github.rest.actions.getWorkflowRun({
+                ...context.repo, run_id: runId,
+              });
+              if (run.event !== 'pull_request' || run.head_sha !== pr.head.sha ||
+                  run.head_branch !== pr.head.ref || run.head_repository?.id !== pr.head.repo.id ||
+                  run.status !== 'completed' || !['failure', 'timed_out'].includes(run.conclusion)) {
+                throw new Error('That run must be a failed pull-request workflow for the current head of this PR.');
+              }
+              if (run.pull_requests.length) {
+                if (!run.pull_requests.some(candidate => candidate.number === pr.number)) {
+                  throw new Error('That workflow run does not belong to this pull request.');
+                }
+              } else {
+                // Fork runs can omit pull_requests; reject ambiguous branch reuse.
+                const candidates = await github.paginate(github.rest.pulls.list, {
+                  ...context.repo, state: 'all', head: `${pr.head.repo.owner.login}:${pr.head.ref}`, per_page: 100,
+                });
+                const atRun = candidates.filter(candidate =>
+                  candidate.head.repo?.id === pr.head.repo.id &&
+                  candidate.created_at <= run.created_at &&
+                  (!candidate.closed_at || candidate.closed_at >= run.created_at));
+                if (atRun.length !== 1 || atRun[0].number !== pr.number) {
+                  throw new Error('The workflow run cannot be unambiguously associated with this pull request.');
+                }
+              }
+              const { data: latest } = await github.rest.pulls.get({
+                ...context.repo, pull_number: issue.number,
+              });
+              if (latest.state !== 'open' || latest.head.sha !== pr.head.sha || latest.head.repo?.id !== pr.head.repo.id) {
+                throw new Error('The pull request changed; request the rerun again.');
+              }
+              await github.rest.actions.reRunWorkflowFailedJobs({ ...context.repo, run_id: runId });
+              await reply(`Requested a rerun of failed jobs for workflow run ${runId}.`);
+            } catch (error) {
+              await reply(`Could not rerun failed jobs: ${error.message}`);
+              throw error;
+            }
