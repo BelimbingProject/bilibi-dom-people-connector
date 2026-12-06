@@ -279,15 +279,15 @@ impl State {
                 }
                 let field = values.get("field").map(String::as_str).unwrap_or("");
                 let value = values.get("value").map(String::as_str).unwrap_or("");
-                let parsed = if !RETENTION_FIELDS.iter().any(|f| f.0 == field) {
-                    Err(crate::ConnectorError::InvalidRetentionPolicy)
-                } else if value.is_empty() {
-                    Ok(Value::Null)
-                } else {
-                    value
+                let parsed = match RETENTION_FIELDS.iter().find(|f| f.0 == field) {
+                    Some((_, _, _, _, nullable)) if value.is_empty() && *nullable => {
+                        Ok(Value::Null)
+                    }
+                    Some(_) if !value.is_empty() => value
                         .parse::<i64>()
                         .map(|v| json!(v))
-                        .map_err(|_| crate::ConnectorError::InvalidRetentionPolicy)
+                        .map_err(|_| crate::ConnectorError::InvalidRetentionPolicy),
+                    _ => Err(crate::ConnectorError::InvalidRetentionPolicy),
                 };
                 let result = match parsed {
                     Ok(value) => crate::agent::submit(

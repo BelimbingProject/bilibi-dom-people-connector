@@ -16,7 +16,7 @@ use jiff::Timestamp;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, OnceLock},
+    sync::{Arc, RwLock},
 };
 
 pub(crate) const CONFIGURE: &str = "people_connector.connector.connection.configure";
@@ -29,20 +29,24 @@ pub(crate) const SAVE_RETENTION_POLICY: &str = "people_connector.connector.reten
 pub(crate) const SAVE_FILE_POLICY: &str = "people_connector.connector.file_policy.save";
 pub(crate) const SAVE_BACKUP_POLICY: &str = "people_connector.connector.backup_policy.save";
 
-static FACADE: OnceLock<Arc<Connector>> = OnceLock::new();
+static FACADE: RwLock<Option<Arc<Connector>>> = RwLock::new(None);
 
 pub(crate) fn bind(facade: Arc<Connector>) -> bilibi_module_registry::Result<()> {
-    FACADE.set(facade).map_err(|_| {
+    let mut slot = FACADE.write().map_err(|_| {
         bilibi_module_registry::RegistryError::Service(
-            "duplicate Connector operation binding".into(),
+            "Connector operation binding lock poisoned".into(),
         )
-    })
+    })?;
+    *slot = Some(facade);
+    Ok(())
 }
 
-pub(super) fn facade() -> bilibi_agent_api::Result<&'static Connector> {
+pub(super) fn facade() -> bilibi_agent_api::Result<Arc<Connector>> {
     FACADE
-        .get()
-        .map(Arc::as_ref)
+        .read()
+        .map_err(|_| bilibi_agent_api::Error::Backend(Error::Internal))?
+        .as_ref()
+        .cloned()
         .ok_or(bilibi_agent_api::Error::Backend(Error::Internal))
 }
 
@@ -185,7 +189,7 @@ fn configure_schema() -> Value {
         "required": ["company_id", "provider_id"],
         "properties": {
             "company_id": {"type": "integer", "minimum": 1, "title": "Company"},
-            "provider_id": {"type": "string", "maxLength": 100, "title": "Provider"}
+            "provider_id": {"type": "string", "title": "Provider"}
         }
     })
 }
