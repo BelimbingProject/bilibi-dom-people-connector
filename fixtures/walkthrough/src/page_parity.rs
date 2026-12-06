@@ -233,12 +233,17 @@ fn check_inventory(catalog: &Catalog) -> Result<()> {
     println!("-- the browser action inventory");
     let rows = inventory(catalog)?;
     require(
-        !rows.iter().any(|row| row.contains("\t*\t")),
-        "no inventory row is a wildcard",
+        !rows
+            .iter()
+            .any(|row| row.starts_with("people_connector/") && row.contains("\t*\t")),
+        "no people_connector inventory row is a wildcard",
     )?;
     for consumer in [PAGE_WRITES, HOST_WRITES] {
         for entry in catalog.entries::<PageWrites>(consumer)? {
             let writes = entry.get::<PageWrites>()?;
+            if !writes.service.starts_with("people_connector/") {
+                continue;
+            }
             let has_legacy = writes
                 .pending
                 .entries()

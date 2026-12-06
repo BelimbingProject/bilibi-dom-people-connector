@@ -194,7 +194,6 @@ fn retention_changes(value: &Value) -> bilibi_agent_api::Result<(i64, Map<String
         .remove("company_id")
         .and_then(|v| v.as_i64())
         .ok_or_else(|| refusal(ConnectorError::InvalidRetentionPolicy))?;
-    validate_retention_changes(&map).map_err(refusal)?;
     Ok((company_id, map))
 }
 
@@ -222,7 +221,8 @@ impl WriteHandler for SaveRetentionPolicy {
             let (company, changes) = retention_changes(value)?;
             let facade = facade()?;
             let sql = client.sql_client().await?;
-            authorize(sql, scope, company).await.map_err(refusal)?;
+            let company = authorize(sql, scope, company).await.map_err(refusal)?;
+            validate_retention_changes(&changes).map_err(refusal)?;
             check_writable(sql, scope, company, false)
                 .await
                 .map_err(refusal)?;
