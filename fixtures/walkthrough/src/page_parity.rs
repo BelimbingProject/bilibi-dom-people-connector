@@ -351,6 +351,17 @@ pub(super) async fn run(url: &str) -> Result<()> {
         .get::<bilibi_base::step_up::StepUp>(bilibi_base::step_up::SERVICE)?
         .set_enforced(false);
 
+    // Re-running the connector service factory in the same OS process rebinds FACADE cleanly.
+    let connector_service = modules
+        .iter()
+        .find(|m| m.id == "people_connector/connector")
+        .and_then(|m| m.services.iter().find(|s| s.id == SERVICE))
+        .ok_or("connector service missing")?;
+    require(
+        (connector_service.factory)(&services).is_ok(),
+        "re-running people_connector/connector service factory rebinds FACADE cleanly",
+    )?;
+
     check_inventory(&catalog)?;
 
     let grants = services.get::<Grants>("base/authz.grants")?;
@@ -792,7 +803,126 @@ pub(super) async fn run(url: &str) -> Result<()> {
         "AI Connect backup_policy.save matches browser and records same audit",
     )?;
 
-    // 8. permit enforcement: contracted events refuse uncontracted facade writes
+    // 8. schema/validation error mapping and authorize-before-validate guards
+    let empty_batch = event(
+        db,
+        ops_page.as_mut(),
+        &manager,
+        &token,
+        json!({"type": "save_policy", "id": "1", "field": "batch_size", "value": ""}),
+    )
+    .await?;
+    let empty_retry = event(
+        db,
+        ops_page.as_mut(),
+        &manager,
+        &token,
+        json!({"type": "save_policy", "id": "1", "field": "retry_minutes", "value": ""}),
+    )
+    .await?;
+    let retention_msg = "Enter a whole number within the stated range, or clear a retention period to keep records.";
+    require(
+        empty_batch.html.contains(retention_msg)
+            && empty_retry.html.contains(retention_msg)
+            && !empty_batch.html.contains("Record kept because the operation failed")
+            && !empty_retry.html.contains("Record kept because the operation failed"),
+        "empty non-nullable retention fields render InvalidRetentionPolicy instead of generic failure",
+    )?;
+
+    let long_provider = "x".repeat(120);
+    let long_provider_body = event(
+        db,
+        conn_page.as_mut(),
+        &manager,
+        &token,
+        json!({"type": "configure", "provider_id": long_provider}),
+    )
+    .await?;
+    require(
+        long_provider_body
+            .html
+            .contains("That provider is not installed. Choose another.")
+            && !long_provider_body
+                .html
+                .contains("Workforce identity is unavailable"),
+        "over-100-byte provider_id renders Unsupported instead of workforce failure",
+    )?;
+
+    // Cross-tenant company with out-of-range retention field must fail authorize (NotFound), not InvalidInput.
+    let cross_tenant_preview = plans
+        .preview(
+            db,
+            &agent,
+            &[PlannedOperation {
+                key: "people_connector.connector.retention_policy.save".into(),
+                input: json!({"company_id": 100, "batch_size": 0}),
+            }],
+        )
+        .await?;
+    let cross_tenant_commit = agent_commit(
+        db,
+        &plans,
+        &agent,
+        "people_connector.connector.retention_policy.save",
+        json!({"company_id": 100, "batch_size": 0}),
+    )
+    .await;
+    let is_not_found = |e: &bilibi_agent_api::Error| match e {
+        bilibi_agent_api::Error::NotFound | bilibi_agent_api::Error::Backend(Error::NotFound) => {
+            true
+        }
+        bilibi_agent_api::Error::PlanRejected(results) => {
+            results[0]["error"]["code"] == "not_found"
+        }
+        _ => false,
+    };
+    require(
+        cross_tenant_preview["valid"] == false
+            && cross_tenant_preview["results"][0]["error"]["code"] == "not_found"
+            && cross_tenant_commit.as_ref().is_err_and(is_not_found),
+        "retention_policy.save checks company authorization before validating out-of-range fields (cross-tenant)",
+    )?;
+
+    grants
+        .set_direct(db, &admin, 1, MANAGE, Some(Direct::Deny))
+        .await?;
+    let preview_unauth = plans
+        .preview(
+            db,
+            &agent,
+            &[PlannedOperation {
+                key: "people_connector.connector.retention_policy.save".into(),
+                input: json!({"company_id": 1, "batch_size": 0}),
+            }],
+        )
+        .await?;
+    let commit_unauth = agent_commit(
+        db,
+        &plans,
+        &agent,
+        "people_connector.connector.retention_policy.save",
+        json!({"company_id": 1, "batch_size": 0}),
+    )
+    .await;
+    grants
+        .set_direct(
+            db,
+            &admin,
+            1,
+            MANAGE,
+            Some(Direct::Allow(bilibi_authz::Reach::All)),
+        )
+        .await?;
+    require(
+        preview_unauth["valid"] == false
+            && preview_unauth["results"][0]["error"]["code"] == "missing_capability"
+            && commit_unauth.as_ref().is_err_and(|e| {
+                agent_refused(e, "people_connector.connector.retention_policy.save")
+            }),
+        "retention_policy.save refuses revoked capability before validating out-of-range fields",
+    )?;
+
+    // 9. permit enforcement: contracted events refuse uncontracted facade writes
     println!("-- the permits refuse uncontracted writes");
     let mut forged_failed = true;
     for (service, name) in [
