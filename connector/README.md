@@ -296,3 +296,21 @@ Without a mounted People directory port, the page explains that People is absent
 For the disposable page proof, mount the Connector without People, then run `cargo run -p bilibi-people-connector-walkthrough --example connections`. This example contributes its own company port with deliberately different company axes and a scripted directory. It drives the actual page service against PostgreSQL, including sync replay, malformed records, secret masking, read-only viewing and a grant revoked while a removal confirmation is open. Run `--example connections-server` with the same `DATABASE_URL`, `APP_ORIGIN` and `BIND_ADDR` to use the fixture in a browser. These contributions are confined to the examples; the product catalog has no fixture providers.
 
 The connection screens keep their explicit company choosers and declare tenant-wide page scope. Their top bar says **All workplaces**; switching the session desk does not change the company selected on those screens. Each operational read and write still proves the selected company and its existing capability.
+
+## Shared operation contracts and page writes
+
+Single-transaction configuration and management writes across all four pages execute through `base/agent_api`'s `PageContracts` and share reviewed `WriteHandler` operations (`people_connector.connector.*`, capability `people-connector.connections.manage`) with AI Connect:
+
+| Page service | Event | Operation contract or allowance |
+| --- | --- | --- |
+| `connections_pages` | `configure`, `set_enabled`, `remove`, `resolve_issue`, `save_policy` | `people_connector.connector.connection.configure`, `.set_enabled`, `.remove`, `.issue.resolve`, `.sync_policy.save` |
+| `connections_pages` | `save_credential`, `save_webhook` | `Pending::HumanOnly` (encrypted provider and webhook signing secrets never enter agent context) |
+| `connections_pages` | `synchronise` | `Pending::Temporary` (releases the database connection to read adapter streams between transactions) |
+| `operations_pages` | `run_doctor`, `save_policy` | `people_connector.connector.doctor.run`, `.retention_policy.save` |
+| `operations_pages` | `purge` | `Pending::Temporary` (commits each candidate across separate transactions and deletes artifacts outside a contract) |
+| `files_pages` | `save_policy` | `people_connector.connector.file_policy.save` |
+| `files_pages` | `import`, `export`, `purge` | `Pending::Temporary` (exchanges browser file bytes and artifacts through `base/artifacts` outside a contract) |
+| `backups_pages` | `save_policy` | `people_connector.connector.backup_policy.save` |
+| `backups_pages` | `backup`, `preview`, `restore`, `recover`, `purge`, `retry_purge` | `Pending::Temporary` (reads/deletes `base/artifacts` and runs multi-transaction recovery outside a contract) |
+
+Confirmation-opening events (`request_remove`, `request_restore`, `request_purge`) only set server-side confirmation state after rechecking `authorize` and make no database writes. Run `cargo run -p bilibi-people-connector-walkthrough --example page-parity` on a disposable database to verify the browser action inventory, browser/AI parity for every shared operation, permit enforcement and permission refusal without writes.

@@ -1,9 +1,10 @@
 //! Bilimbi Connector.Web.ConnectionsLive: company setup, synchronisation and inbound policy.
 use crate::{
     ConnectionState, Connector, ConnectorError, Credential, Freshness, Status, SyncOptions,
-    SyncPolicyUpdate, SyncSummary, WebhookSettingsUpdate, WebhookSummary, VIEW,
+    SyncSummary, WebhookSettingsUpdate, WebhookSummary, VIEW,
 };
 use askama::Template;
+use bilibi_agent_api::page::PageContracts;
 use bilibi_database::{Db, Error, Result};
 use bilibi_datetime::{DisplayContext, DisplayPolicy, Format, Precision};
 use bilibi_module_registry::{
@@ -39,7 +40,27 @@ const WRITES: &[&str] = &[
     "save_webhook",
 ];
 inventory::submit! { Contribution::new(ROUTES, "people_connector/connector.connections", Provenance { module: crate::MODULE, source: file!(), line: line!() }, &Route { company_scope: bilibi_module_registry::contributions::CompanyScope::Tenant, method: Method::Get, path: crate::CONNECTIONS_PATH, service: PAGE_ID, operation: "connections", access: Access::Capability(VIEW), framed: true }) }
-inventory::submit! { Contribution::new(PAGE_WRITES, PAGE_ID, Provenance { module: crate::MODULE, source: file!(), line: line!() }, &PageWrites { service: PAGE_ID, contracts: &[], pending: Pending::Events { events: WRITES, reason: "Bilimbi connection facade writes; reviewed operation contracts are a separate port slice." } }) }
+inventory::submit! { Contribution::new(PAGE_WRITES, PAGE_ID, Provenance { module: crate::MODULE, source: file!(), line: line!() }, &PageWrites {
+    service: PAGE_ID,
+    contracts: &[
+        ("configure", crate::agent::CONFIGURE),
+        ("set_enabled", crate::agent::SET_ENABLED),
+        ("remove", crate::agent::REMOVE),
+        ("resolve_issue", crate::agent::RESOLVE_ISSUE),
+        ("save_policy", crate::agent::SAVE_SYNC_POLICY),
+    ],
+    pending: Pending::Multiple(&[
+        Pending::HumanOnly {
+            events: &["save_credential", "save_webhook"],
+            reason: "Provider credentials and webhook signing secrets are entered or cleared directly by a human operator so plaintext secrets never enter agent context.",
+        },
+        Pending::Temporary {
+            events: &["synchronise"],
+            reason: "Synchronisation releases the database connection to read external adapter streams before committing outcomes in a second transaction.",
+            issue: "https://github.com/BelimbingProject/bilibi/issues/1011",
+        },
+    ]),
+}) }
 pub(crate) fn pages_service(
     services: &Services,
 ) -> bilibi_module_registry::Result<Arc<dyn std::any::Any + Send + Sync>> {
@@ -55,6 +76,7 @@ pub(crate) fn pages_service(
     Ok(Arc::new(PageService(Arc::new(Pages {
         operations_available,
         connector: services.get(crate::SERVICE)?,
+        contracts: services.get(bilibi_agent_api::page::SERVICE)?,
         display: services.get("base/datetime.display")?,
         locales: services.get("base/locale.locales")?,
         settings: services.get("base/settings.store")?,
@@ -64,6 +86,7 @@ pub(crate) fn pages_service(
 struct Pages {
     operations_available: bool,
     connector: Arc<Connector>,
+    contracts: Arc<PageContracts>,
     display: Arc<DisplayPolicy>,
     locales: Arc<bilibi_locale::Locales>,
     settings: Arc<bilibi_settings::Settings>,
@@ -285,6 +308,7 @@ impl State {
         &mut self,
         db: &mut Db,
         scope: &Scope,
+        credential: &str,
         payload: &serde_json::Value,
     ) -> Result<()> {
         let event = payload["type"].as_str().unwrap_or("");
@@ -354,22 +378,41 @@ impl State {
         }
         self.form_error = None;
         let connector = self.pages.connector.clone();
+        let contracts = self.pages.contracts.clone();
         match event {
-            "configure" => self.outcome(
-                connector
-                    .configure_connection(
-                        db,
-                        scope,
-                        company,
-                        values.get("provider_id").map(String::as_str).unwrap_or(""),
-                    )
-                    .await,
-                "Connection saved. It stays disabled until you enable it.",
-            ),
+            "configure" => {
+                let provider_id = values.get("provider_id").map(String::as_str).unwrap_or("");
+                let result = crate::agent::submit(
+                    &contracts,
+                    db,
+                    scope,
+                    credential,
+                    PAGE_ID,
+                    "configure",
+                    crate::agent::CONFIGURE,
+                    serde_json::json!({"company_id": company, "provider_id": provider_id}),
+                )
+                .await?;
+                self.outcome(
+                    result,
+                    "Connection saved. It stays disabled until you enable it.",
+                );
+            }
             "set_enabled" => {
                 if let Some(enabled) = values.get("enabled").and_then(|s| s.parse::<bool>().ok()) {
+                    let result = crate::agent::submit(
+                        &contracts,
+                        db,
+                        scope,
+                        credential,
+                        PAGE_ID,
+                        "set_enabled",
+                        crate::agent::SET_ENABLED,
+                        serde_json::json!({"company_id": company, "enabled": enabled}),
+                    )
+                    .await?;
                     self.outcome(
-                        connector.set_enabled(db, scope, company, enabled).await,
+                        result,
                         if enabled {
                             "Connection enabled."
                         } else {
@@ -417,14 +460,23 @@ impl State {
             }
             "remove" => {
                 let pending = self.pending_remove.take();
-                self.outcome(
-                    if pending == Some(company) {
-                        connector.remove_connection(db, scope, company).await
-                    } else {
-                        Err(ConnectorError::Conflict)
-                    },
-                    "Connection removed.",
-                );
+                let result = if pending == Some(company) {
+                    crate::agent::submit(
+                        &contracts,
+                        db,
+                        scope,
+                        credential,
+                        PAGE_ID,
+                        "remove",
+                        crate::agent::REMOVE,
+                        serde_json::json!({"company_id": company}),
+                    )
+                    .await?
+                    .map(|_| ())
+                } else {
+                    Err(ConnectorError::Conflict)
+                };
+                self.outcome(result, "Connection removed.");
             }
             "synchronise" => {
                 let key = values.get("key").map(String::as_str).unwrap_or("");
@@ -475,7 +527,18 @@ impl State {
             }
             "resolve_issue" => {
                 let result = match params::positive_id(values.get("id").map(String::as_str)) {
-                    Some(id) => connector.resolve_issue(db, scope, company, id).await,
+                    Some(id) => crate::agent::submit(
+                        &contracts,
+                        db,
+                        scope,
+                        credential,
+                        PAGE_ID,
+                        "resolve_issue",
+                        crate::agent::RESOLVE_ISSUE,
+                        serde_json::json!({"company_id": company, "issue_id": id}),
+                    )
+                    .await?
+                    .map(|_| ()),
                     None => Err(ConnectorError::NotFound),
                 };
                 self.outcome(result, "Issue marked resolved.");
@@ -485,18 +548,35 @@ impl State {
                     .map_err(bilibi_database::Error::refused)?;
                 let integer = |key| {
                     form.get(key)
-                        .and_then(|v| v.trim().parse().ok())
+                        .and_then(|v| v.trim().parse::<i64>().ok())
                         .ok_or(ConnectorError::InvalidPolicy("values"))
                 };
                 let parsed = (|| {
-                    Ok(SyncPolicyUpdate {
-                        page_limit: Some(integer("page_limit")?),
-                        max_age_minutes: Some(integer("max_age_minutes")?),
-                        run_timeout_minutes: Some(integer("run_timeout_minutes")?),
-                    })
+                    Ok((
+                        integer("page_limit")?,
+                        integer("max_age_minutes")?,
+                        integer("run_timeout_minutes")?,
+                    ))
                 })();
                 let result = match parsed {
-                    Ok(update) => connector.put_sync_policy(db, scope, company, update).await,
+                    Ok((page_limit, max_age_minutes, run_timeout_minutes)) => {
+                        crate::agent::submit(
+                            &contracts,
+                            db,
+                            scope,
+                            credential,
+                            PAGE_ID,
+                            "save_policy",
+                            crate::agent::SAVE_SYNC_POLICY,
+                            serde_json::json!({
+                                "company_id": company,
+                                "page_limit": page_limit,
+                                "max_age_minutes": max_age_minutes,
+                                "run_timeout_minutes": run_timeout_minutes,
+                            }),
+                        )
+                        .await?
+                    }
                     Err(error) => Err(error),
                 };
                 self.outcome(result, "Synchronisation policy saved.");
@@ -604,7 +684,10 @@ impl LiveState<Scope, Error> for State {
     fn update<'a>(&'a mut self, request: LiveRequest<'a, Scope>) -> LiveFuture<'a, Error> {
         Box::pin(async move {
             match request.input {
-                LiveInput::Event(payload) => self.event(request.db, request.scope, payload).await?,
+                LiveInput::Event(payload) => {
+                    self.event(request.db, request.scope, request.credential, payload)
+                        .await?
+                }
                 LiveInput::Params(query) => self.select(request.db, request.scope, query).await?,
                 LiveInput::Refresh => self.refresh(request.db, request.scope).await?,
             }

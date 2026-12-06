@@ -34,6 +34,7 @@
 //! last run, issues and policy. Only `synchronise` invokes adapters.
 //!
 //! See `README.md`.
+mod agent;
 mod doctor;
 mod operations_web;
 mod retention;
@@ -81,11 +82,11 @@ pub use people::{Read, Reference, WorkforceCompany, DIRECTORY_PORT, NATIVE_SOURC
 use bilibi_company::WriteError;
 use bilibi_database::{Db, Error, MutationBoundary, MutationTransaction};
 use bilibi_party_ids::OrganisationId;
-use bilibi_ports::Ports;
+use bilibi_ports::{PortClient, Ports};
 use bilibi_settings::{Settings, Target};
 use bilibi_tenancy::Scope;
 use connections::{Connection, Mapping};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 use tokio_postgres::GenericClient;
@@ -280,7 +281,7 @@ fn not_current_sentence(freshness: &Freshness) -> &'static str {
 }
 
 /// A company's connection state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ConnectionState {
     /// No stored connection.
@@ -303,7 +304,7 @@ impl ConnectionState {
 /// `Connector.Status`). `platform_company_id` is the Core Company in the
 /// caller's tenant; `workforce_company_id` the People Workforce company it
 /// maps to. `credential_stored` reports only whether a secret exists.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub state: ConnectionState,
     pub platform_company_id: i64,
@@ -396,13 +397,30 @@ impl Connector {
     ) -> Result<Status> {
         let client = db.get_mut().await.map_err(Error::from)?;
         let company_id = authorize(&**client, scope, platform_company_id).await?;
-        let provider = self.registry.fetch(provider_id)?.clone();
+        self.registry.fetch(provider_id)?;
         let mut tx = self
             .begin(client, scope, "people-connector.configure_connection")
             .await?;
-        require_writable(&tx, scope, company_id).await?;
-        let current =
-            Status::from_workforce(people::company(&self.ports, &tx, scope, company_id).await?)?;
+        let status = self
+            .configure_connection_in(&mut tx, scope, company_id, provider_id)
+            .await?;
+        tx.commit().await?;
+        Ok(status)
+    }
+
+    pub(crate) async fn configure_connection_in(
+        &self,
+        tx: &mut MutationTransaction<'_>,
+        scope: &Scope,
+        platform_company_id: i64,
+        provider_id: &str,
+    ) -> Result<Status> {
+        let company_id = authorize(tx.sql(), scope, platform_company_id).await?;
+        let provider = self.registry.fetch(provider_id)?.clone();
+        require_writable(tx, scope, company_id).await?;
+        let current = Status::from_workforce(
+            people::company(&self.ports, tx.sql(), scope, company_id).await?,
+        )?;
         let tenant = scope.tenant();
         let mapping = Mapping {
             provider_id: provider.id.clone(),
@@ -423,25 +441,25 @@ impl Connector {
         }
         match connections::find(tx.sql(), tenant, company_id, true).await? {
             None => {
-                connections::insert(&mut tx, tenant, company_id, mapping).await?;
+                connections::insert(tx, tenant, company_id, mapping).await?;
             }
             Some(connection) => {
                 let provider_changed = connection.provider_id != provider.id;
                 let remapped = connection.workforce_source_id != mapping.workforce_source_id
                     || connection.workforce_company_id != mapping.workforce_company_id;
                 if provider_changed {
-                    self.delete_credential(&mut tx, scope, &connection).await?;
+                    self.delete_credential(tx, scope, &connection).await?;
                 }
                 if provider_changed || remapped {
-                    webhook_store::clear(&mut tx, &connection).await?;
-                    sync_store::reset(&mut tx, &connection).await?;
+                    webhook_store::clear(tx, &connection).await?;
+                    sync_store::reset(tx, &connection).await?;
                 }
                 let enabled = connection.enabled && !provider_changed && !remapped;
-                connections::update(&mut tx, connection, mapping, enabled).await?;
+                connections::update(tx, connection, mapping, enabled).await?;
             }
         }
-        tx.commit().await?;
-        self.status(db, scope, company_id).await
+        self.status_with(tx.sql(), tx.sql(), scope, company_id)
+            .await
     }
 
     /// Stores a secret for a connection whose provider declares one (Bilimbi
@@ -529,9 +547,25 @@ impl Connector {
         let mut tx = self
             .begin(client, scope, "people-connector.set_enabled")
             .await?;
-        require_writable(&tx, scope, company_id).await?;
-        let current =
-            Status::from_workforce(people::company(&self.ports, &tx, scope, company_id).await?)?;
+        let status = self
+            .set_enabled_in(&mut tx, scope, company_id, enabled)
+            .await?;
+        tx.commit().await?;
+        Ok(status)
+    }
+
+    pub(crate) async fn set_enabled_in(
+        &self,
+        tx: &mut MutationTransaction<'_>,
+        scope: &Scope,
+        platform_company_id: i64,
+        enabled: bool,
+    ) -> Result<Status> {
+        let company_id = authorize(tx.sql(), scope, platform_company_id).await?;
+        require_writable(tx, scope, company_id).await?;
+        let current = Status::from_workforce(
+            people::company(&self.ports, tx.sql(), scope, company_id).await?,
+        )?;
         let (connection, provider) = self
             .connection_provider(tx.sql(), scope, company_id)
             .await?;
@@ -543,10 +577,10 @@ impl Connector {
             return Err(ConnectorError::CredentialMissing);
         }
         if connection.enabled != enabled {
-            connections::set_enabled(&mut tx, connection, enabled).await?;
+            connections::set_enabled(tx, connection, enabled).await?;
         }
-        tx.commit().await?;
-        self.status(db, scope, company_id).await
+        self.status_with(tx.sql(), tx.sql(), scope, company_id)
+            .await
     }
 
     /// Removes the company's connection and its stored credential (Bilimbi
@@ -562,18 +596,30 @@ impl Connector {
         let mut tx = self
             .begin(client, scope, "people-connector.remove_connection")
             .await?;
-        require_writable(&tx, scope, company_id).await?;
+        self.remove_connection_in(&mut tx, scope, company_id)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn remove_connection_in(
+        &self,
+        tx: &mut MutationTransaction<'_>,
+        scope: &Scope,
+        platform_company_id: i64,
+    ) -> Result<()> {
+        let company_id = authorize(tx.sql(), scope, platform_company_id).await?;
+        require_writable(tx, scope, company_id).await?;
         let connection = connections::find(tx.sql(), scope.tenant(), company_id, true)
             .await?
             .ok_or(ConnectorError::Disconnected)?;
-        self.delete_credential(&mut tx, scope, &connection).await?;
-        webhook_store::clear(&mut tx, &connection).await?;
-        webhook_store::remove(&mut tx, &connection).await?;
-        sync_store::remove(&mut tx, &connection).await?;
-        file_store::detach(&mut tx, scope.tenant(), connection.id).await?;
-        backup_store::detach(&mut tx, scope.tenant(), connection.id).await?;
-        connections::delete(&mut tx, connection).await?;
-        tx.commit().await?;
+        self.delete_credential(tx, scope, &connection).await?;
+        webhook_store::clear(tx, &connection).await?;
+        webhook_store::remove(tx, &connection).await?;
+        sync_store::remove(tx, &connection).await?;
+        file_store::detach(tx, scope.tenant(), connection.id).await?;
+        backup_store::detach(tx, scope.tenant(), connection.id).await?;
+        connections::delete(tx, connection).await?;
         Ok(())
     }
 
@@ -583,17 +629,28 @@ impl Connector {
         scope: &Scope,
         platform_company_id: i64,
     ) -> Result<Status> {
+        self.status_with(client, client, scope, platform_company_id)
+            .await
+    }
+
+    pub(crate) async fn status_with<'a>(
+        &'a self,
+        sql: &(impl GenericClient + Sync),
+        port_client: impl Into<PortClient<'a>>,
+        scope: &'a Scope,
+        platform_company_id: i64,
+    ) -> Result<Status> {
         let current = Status::from_workforce(
-            people::company(&self.ports, client, scope, platform_company_id).await?,
+            people::company(&self.ports, port_client, scope, platform_company_id).await?,
         )?;
         let Some(connection) =
-            connections::find(client, scope.tenant(), current.platform_company_id, false).await?
+            connections::find(sql, scope.tenant(), current.platform_company_id, false).await?
         else {
             return Ok(current);
         };
         require_mapping(&connection, &current)?;
         let credential_stored = self
-            .credential_stored(client, scope, connection.platform_company_id)
+            .credential_stored(sql, scope, connection.platform_company_id)
             .await?;
         Ok(Status {
             state: if connection.enabled {
@@ -608,7 +665,7 @@ impl Connector {
     }
 
     /// Reports only the presence of the encrypted company override.
-    async fn credential_stored(
+    pub(crate) async fn credential_stored(
         &self,
         client: &(impl GenericClient + Sync),
         scope: &Scope,
@@ -629,7 +686,7 @@ impl Connector {
 
     /// The company's locked connection and its installed provider, read only
     /// after the company lock so concurrent provider changes cannot race it.
-    async fn connection_provider(
+    pub(crate) async fn connection_provider(
         &self,
         client: &(impl GenericClient + Sync),
         scope: &Scope,
@@ -676,7 +733,7 @@ impl Connector {
 
 /// The scope's signed-in actor holds `people-connector.connections.manage`
 /// with Core Company reach to the company (Bilimbi `authorize/2`).
-async fn authorize(
+pub(crate) async fn authorize(
     client: &(impl GenericClient + Sync),
     scope: &Scope,
     platform_company_id: i64,
@@ -686,14 +743,14 @@ async fn authorize(
         .map_err(ConnectorError::from)
 }
 
-/// The company's writable lock, held for the write: an archived company is
-/// read-only for good.
-async fn require_writable(
-    tx: &MutationTransaction<'_>,
+/// Checks non-archived company writability with optional row locking.
+pub(crate) async fn check_writable(
+    client: &(impl bilibi_tenancy::ProofClient + GenericClient),
     scope: &Scope,
     company_id: i64,
+    lock: bool,
 ) -> Result<()> {
-    bilibi_company::require_writable(tx.sql(), scope, company_id, true)
+    bilibi_company::require_writable(client, scope, company_id, lock)
         .await
         .map_err(|error| match error {
             WriteError::NotFound => ConnectorError::NotFound,
@@ -703,11 +760,21 @@ async fn require_writable(
         })?;
     // A grant may have been revoked while this write waited for the company
     // lock. Re-prove it on the transaction that will perform the mutation.
-    authorize(tx.sql(), scope, company_id).await?;
+    authorize(client, scope, company_id).await?;
     Ok(())
 }
 
-fn require_mapping(connection: &Connection, current: &Status) -> Result<()> {
+/// The company's writable lock, held for the write: an archived company is
+/// read-only for good.
+async fn require_writable(
+    tx: &MutationTransaction<'_>,
+    scope: &Scope,
+    company_id: i64,
+) -> Result<()> {
+    check_writable(tx.sql(), scope, company_id, true).await
+}
+
+pub(crate) fn require_mapping(connection: &Connection, current: &Status) -> Result<()> {
     if connection.platform_company_id != current.platform_company_id
         || connection.workforce_source_id != current.workforce_source_id
         || connection.workforce_company_id != current.workforce_company_id

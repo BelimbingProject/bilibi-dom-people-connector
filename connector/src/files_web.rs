@@ -1,6 +1,7 @@
 //! Bilimbi Connector.Web.FilesLive and FilesController; server-owned uploads and confirmation.
 use crate::{Connector, FilePolicy, FileSummary, MANAGE};
 use askama::Template;
+use bilibi_agent_api::page::PageContracts;
 use bilibi_database::{Db, Error, Result};
 use bilibi_datetime::{DisplayContext, DisplayPolicy, Format, Precision};
 use bilibi_module_registry::{
@@ -47,10 +48,21 @@ macro_rules! provenance {
 }
 inventory::submit! {Contribution::new(ROUTES,"people_connector/connector.files",provenance!(),&Route{ company_scope: bilibi_module_registry::contributions::CompanyScope::Tenant,method:Method::Get,path:"/integrations/people/files",service:PAGE_SERVICE,operation:"files",access:Access::Capability(MANAGE),framed:true})}
 inventory::submit! {Contribution::new(DOWNLOADS,"people_connector/connector.file_download",provenance!(),&DownloadRoute{path:"/integrations/people/files/{company_id}/{id}",service:DOWNLOAD_SERVICE,operation:"download",access:Access::Capability(MANAGE)})}
-inventory::submit! {Contribution::new(PAGE_WRITES,PAGE_SERVICE,provenance!(),&PageWrites{service:PAGE_SERVICE,contracts:&[],pending:Pending::Events{events:&["save_policy","import","export","purge"],reason:"Bilimbi file exchange facade writes; operation contracts are a separate port slice."}})}
+inventory::submit! {Contribution::new(PAGE_WRITES,PAGE_SERVICE,provenance!(),&PageWrites{
+    service:PAGE_SERVICE,
+    contracts:&[
+        ("save_policy", crate::agent::SAVE_FILE_POLICY),
+    ],
+    pending:Pending::Temporary{
+        events:&["import","export","purge"],
+        reason:"File import, export and cleanup exchange bytes and artifacts through Base Artifacts outside a single contract transaction.",
+        issue:"https://github.com/BelimbingProject/bilibi/issues/1011",
+    },
+})}
 #[derive(Clone)]
 struct Pages {
     connector: Arc<Connector>,
+    contracts: Arc<PageContracts>,
     display: Arc<DisplayPolicy>,
     locales: Arc<bilibi_locale::Locales>,
 }
@@ -58,6 +70,7 @@ impl Pages {
     fn new(services: &Services) -> bilibi_module_registry::Result<Self> {
         Ok(Self {
             connector: services.get(crate::SERVICE)?,
+            contracts: services.get(bilibi_agent_api::page::SERVICE)?,
             display: services.get("base/datetime.display")?,
             locales: services.get("base/locale.locales")?,
         })
@@ -178,6 +191,7 @@ impl State {
         &mut self,
         db: &mut Db,
         scope: &Scope,
+        credential: &str,
         payload: &serde_json::Value,
     ) -> Result<()> {
         let event = payload["type"].as_str().unwrap_or("");
@@ -249,10 +263,24 @@ impl State {
                 })();
                 let result = match policy {
                     Ok(policy) => {
-                        self.pages
-                            .connector
-                            .put_file_policy(db, scope, company, policy)
-                            .await
+                        crate::agent::submit(
+                            &self.pages.contracts.clone(),
+                            db,
+                            scope,
+                            credential,
+                            PAGE_SERVICE,
+                            "save_policy",
+                            crate::agent::SAVE_FILE_POLICY,
+                            serde_json::json!({
+                                "company_id": company,
+                                "enabled": policy.enabled,
+                                "json_enabled": policy.json_enabled,
+                                "max_bytes": policy.max_bytes,
+                                "max_records": policy.max_records,
+                                "stale_minutes": policy.stale_minutes,
+                            }),
+                        )
+                        .await?
                     }
                     Err(error) => Err(error),
                 };
@@ -598,7 +626,10 @@ impl LiveState<Scope, Error> for State {
     fn update<'a>(&'a mut self, request: LiveRequest<'a, Scope>) -> LiveFuture<'a, Error> {
         Box::pin(async move {
             match request.input {
-                LiveInput::Event(payload) => self.event(request.db, request.scope, payload).await?,
+                LiveInput::Event(payload) => {
+                    self.event(request.db, request.scope, request.credential, payload)
+                        .await?
+                }
                 LiveInput::Params(query) => self.select(request.db, request.scope, query).await?,
                 LiveInput::Refresh => self.refresh(request.db, request.scope).await,
             }

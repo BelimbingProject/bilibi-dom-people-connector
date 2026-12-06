@@ -46,7 +46,7 @@ inventory::submit! {
         id: MODULE,
         layer: Layer::Domains,
         dependencies: &[
-            "base/artifacts", "base/audit", "base/authz", "base/database", "base/datetime", "base/integration", "base/locale", "base/ui", "base/menu", "base/module_registry", "base/party_ids",
+            "base/agent_api", "base/artifacts", "base/audit", "base/authz", "base/database", "base/datetime", "base/integration", "base/locale", "base/ui", "base/menu", "base/module_registry", "base/party_ids",
             "base/ports", "base/settings", "base/system", "base/tenancy", "core/company",
         ],
         migrations: &[(
@@ -75,10 +75,12 @@ inventory::submit! {
                 // own: `Services::catalog` is set only after every factory ran.
                 let modules = bilibi_module_registry::discover()?;
                 let catalog = Catalog::discover(&modules)?;
-                Ok(Arc::new(Connector::from_catalog(
+                let facade = Arc::new(Connector::from_catalog(
                     services, &catalog, &modules, Providers::installed(),
                     services.get::<Ports>(bilibi_ports::SERVICE)?,
-                )?))
+                )?);
+                crate::agent::bind(facade.clone())?;
+                Ok(facade)
             },
         }, Service {
             id: crate::WEBHOOK_SERVICE,

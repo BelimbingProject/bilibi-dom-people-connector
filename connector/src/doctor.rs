@@ -3,15 +3,14 @@ use crate::{
     authorize, connections, people, require_mapping, require_writable, retention::action,
     Connector, ConnectorError, Credential, Freshness, Result, Status,
 };
-use bilibi_database::Db;
-use bilibi_database::Error;
+use bilibi_database::{Db, Error, MutationTransaction};
 use bilibi_settings::Target;
 use bilibi_tenancy::Scope;
 use jiff::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FindingState {
     Ok,
@@ -92,14 +91,25 @@ impl Connector {
         scope: &Scope,
         company: i64,
     ) -> Result<DoctorReport> {
-        use FindingState::{Error as Bad, Ok as Good, Warning};
         let client = db.get_mut().await.map_err(Error::from)?;
         authorize(&**client, scope, company).await?;
-        let tx = self.begin(client, scope, "people-connector.doctor").await?;
-        require_writable(&tx, scope, company).await?;
+        let mut tx = self.begin(client, scope, "people-connector.doctor").await?;
+        let report = self.run_doctor_in(&mut tx, scope, company).await?;
+        tx.commit().await?;
+        Ok(report)
+    }
+    pub(crate) async fn run_doctor_in(
+        &self,
+        tx: &mut MutationTransaction<'_>,
+        scope: &Scope,
+        company: i64,
+    ) -> Result<DoctorReport> {
+        use FindingState::{Error as Bad, Ok as Good, Warning};
+        authorize(tx.sql(), scope, company).await?;
+        require_writable(tx, scope, company).await?;
         let c = connections::find(tx.sql(), scope.tenant(), company, true).await?;
         let now = Timestamp::now();
-        let current = match people::company(&self.ports, &tx, scope, company).await {
+        let current = match people::company(&self.ports, tx.sql(), scope, company).await {
             Ok(read) => Status::from_workforce(read).and_then(|s| {
                 if let Some(c) = &c {
                     require_mapping(c, &s)?;
@@ -259,8 +269,7 @@ impl Connector {
             Finding::tally("stalled_files",counts.get(1),"Abandoned file exchanges","Retry the file exchange to record abandonment and create a fresh receipt."),
             Finding::tally("expired_files",counts.get(2),"Expired file receipts","Remove expired bytes on File exchange; configure receipt retention here."),
         ]);
-        action(&tx,"people-connector.doctor",company,json!({"checks":checks.iter().map(|f|json!({"code":f.code,"state":f.state,"count":f.count})).collect::<Vec<_>>()}),false).await?;
-        tx.commit().await?;
+        action(tx,"people-connector.doctor",company,json!({"checks":checks.iter().map(|f|json!({"code":f.code,"state":f.state,"count":f.count})).collect::<Vec<_>>()}),false).await?;
         Ok(DoctorReport {
             checked_at: now,
             platform_company_id: company,

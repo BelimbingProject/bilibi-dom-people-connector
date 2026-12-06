@@ -150,6 +150,19 @@ fn readable(row: &Value) -> Result<()> {
         Err(ConnectorError::InvalidBackup)
     }
 }
+pub(crate) fn validate_backup_policy(policy: BackupPolicyUpdate) -> Result<()> {
+    if policy
+        .retention_days
+        .is_some_and(|n| !(1..=3650).contains(&n))
+        || policy
+            .preview_minutes
+            .is_some_and(|n| !(1..=60).contains(&n))
+    {
+        return Err(ConnectorError::InvalidBackupPolicy);
+    }
+    Ok(())
+}
+
 fn present(row: Value) -> Result<BackupReceipt> {
     let expired = !live(&row) && row["state"] != "purged";
     let mut receipt: BackupReceipt =
@@ -185,7 +198,7 @@ async fn audit(
     Ok(())
 }
 impl Backup<'_> {
-    async fn policy(
+    pub(crate) async fn policy(
         &self,
         client: &(impl GenericClient + Sync),
         scope: &Scope,
@@ -233,20 +246,25 @@ impl Backup<'_> {
     ) -> Result<BackupPolicy> {
         let client = db.get_mut().await.map_err(Error::from)?;
         authorize(&**client, scope, company).await?;
-        if policy
-            .retention_days
-            .is_some_and(|n| !(1..=3650).contains(&n))
-            || policy
-                .preview_minutes
-                .is_some_and(|n| !(1..=60).contains(&n))
-        {
-            return Err(ConnectorError::InvalidBackupPolicy);
-        }
+        validate_backup_policy(policy)?;
         let mut tx = self
             .connector
             .begin(client, scope, "people-connector.backup.policy")
             .await?;
-        require_writable(&tx, scope, company).await?;
+        let resolved = self.configure_in(&mut tx, scope, company, policy).await?;
+        tx.commit().await?;
+        Ok(resolved)
+    }
+    pub(crate) async fn configure_in(
+        &self,
+        tx: &mut MutationTransaction<'_>,
+        scope: &Scope,
+        company: i64,
+        policy: BackupPolicyUpdate,
+    ) -> Result<BackupPolicy> {
+        authorize(tx.sql(), scope, company).await?;
+        validate_backup_policy(policy)?;
+        require_writable(tx, scope, company).await?;
         connections::find(tx.sql(), scope.tenant(), company, true).await?;
         for (key, value) in POLICY_KEYS
             .into_iter()
@@ -258,7 +276,7 @@ impl Backup<'_> {
             self.connector
                 .settings
                 .put(
-                    &mut tx,
+                    tx,
                     scope,
                     Target::Company(OrganisationId::new(company)?),
                     key,
@@ -266,10 +284,8 @@ impl Backup<'_> {
                 )
                 .await?;
         }
-        audit(&tx, "people-connector.backup.policy", company, None).await?;
-        let resolved = self.policy(tx.sql(), scope, company).await?;
-        tx.commit().await?;
-        Ok(resolved)
+        audit(tx, "people-connector.backup.policy", company, None).await?;
+        self.policy(tx.sql(), scope, company).await
     }
     async fn lock(
         &self,

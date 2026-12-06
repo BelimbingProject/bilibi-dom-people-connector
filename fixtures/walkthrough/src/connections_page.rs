@@ -8,6 +8,7 @@ use bilibi_people_connector_connector::{
 };
 use bilibi_tenancy::{Authentication, Scope};
 use bilibi_ui::page::{LiveBody, LiveInput, LiveRequest, LiveState, PageRequest, PageService};
+use bilibi_user::UserService;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -41,6 +42,7 @@ async fn event(
     db: &mut bilibi_database::Db,
     page: &mut dyn LiveState<Scope, Error>,
     scope: &Scope,
+    credential: &str,
     payload: Value,
 ) -> Result<LiveBody> {
     let mut flat = serde_json::Map::new();
@@ -58,7 +60,7 @@ async fn event(
         .update(LiveRequest {
             db,
             scope,
-            credential: "connections-proof",
+            credential,
             input: LiveInput::Event(&payload),
         })
         .await?)
@@ -201,9 +203,20 @@ pub async fn connections_page_walkthrough() -> Result<()> {
             )),
         )
         .await?;
-    let manager = auth
-        .authenticate(&**client, 1, 1, "connections-proof".into())
-        .await?;
+    let users = services.get::<UserService>("core/user.accounts")?;
+    let login = users
+        .login(
+            db,
+            "manager@example.test",
+            bilibi_walkthrough_fixture::PASSWORD,
+        )
+        .await
+        .map_err(|_| "manager login refused")?;
+    let manager_token = login.token;
+    let manager = {
+        let client = db.get().await?;
+        users.sessions.check(&**client, &manager_token).await?
+    };
     let viewer = auth
         .authenticate(&**client, 1, 2, "connections-proof".into())
         .await?;
@@ -229,6 +242,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         db,
         page.as_mut(),
         &manager,
+        &manager_token,
         json!({"type":"configure", "provider_id":"people.native"}),
     )
     .await?;
@@ -248,6 +262,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         db,
         page.as_mut(),
         &manager,
+        &manager_token,
         json!({"type":"page", "page":"2"}),
     )
     .await?;
@@ -264,6 +279,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         db,
         page.as_mut(),
         &manager,
+        &manager_token,
         json!({"type":"page", "page":"1"}),
     )
     .await?;
@@ -271,6 +287,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         db,
         page.as_mut(),
         &manager,
+        &manager_token,
         json!({"type":"set_enabled", "enabled":"true"}),
     )
     .await?;
@@ -283,6 +300,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         db,
         page.as_mut(),
         &manager,
+        &manager_token,
         json!({"type":"synchronise", "key":key}),
     )
     .await?;
@@ -300,6 +318,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         db,
         page.as_mut(),
         &manager,
+        &manager_token,
         json!({"type":"synchronise", "key":key}),
     )
     .await?;
@@ -319,6 +338,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         db,
         page.as_mut(),
         &manager,
+        &manager_token,
         json!({"type":"synchronise", "key":key, "full":"true"}),
     )
     .await?;
@@ -330,6 +350,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         db,
         page.as_mut(),
         &manager,
+        &manager_token,
         json!({"type":"synchronise", "key":"unissued"}),
     )
     .await?;
@@ -342,6 +363,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         db,
         page.as_mut(),
         &manager,
+        &manager_token,
         json!({"type":"resolve_issue", "id":issue.to_string()}),
     )
     .await?;
@@ -350,14 +372,14 @@ pub async fn connections_page_walkthrough() -> Result<()> {
             && resolved.html.contains("No open issues."),
         "mark resolved refreshes issue list",
     )?;
-    let invalid = event(db, page.as_mut(), &manager, json!({"type":"save_policy", "policy":{"page_limit":"0", "max_age_minutes":"5", "run_timeout_minutes":"1"}})).await?;
+    let invalid = event(db, page.as_mut(), &manager, &manager_token, json!({"type":"save_policy", "policy":{"page_limit":"0", "max_age_minutes":"5", "run_timeout_minutes":"1"}})).await?;
     require(
         invalid
             .html
             .contains("Enter whole numbers within the ranges shown."),
         "invalid policy refuses visibly",
     )?;
-    event(db, page.as_mut(), &manager, json!({"type":"save_policy", "policy":{"page_limit":"100", "max_age_minutes":"60", "run_timeout_minutes":"5"}})).await?;
+    event(db, page.as_mut(), &manager, &manager_token, json!({"type":"save_policy", "policy":{"page_limit":"100", "max_age_minutes":"60", "run_timeout_minutes":"5"}})).await?;
     require(
         connector
             .sync_summary(db, &manager, 1)
@@ -368,12 +390,12 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         "policy saved through page",
     )?;
     let secret = uuid::Uuid::new_v4().simple().to_string().repeat(128);
-    let webhook = event(db, page.as_mut(), &manager, json!({"type":"save_webhook", "webhook":{"enabled":"true", "password":secret, "max_skew_seconds":"300"}})).await?;
+    let webhook = event(db, page.as_mut(), &manager, &manager_token, json!({"type":"save_webhook", "webhook":{"enabled":"true", "password":secret, "max_skew_seconds":"300"}})).await?;
     require(
         webhook.html.contains("Webhook settings saved.") && !webhook.html.contains(&secret),
         "webhook secret stored without HTML exposure",
     )?;
-    event(db, page.as_mut(), &manager, json!({"type":"save_webhook", "webhook":{"enabled":"true", "password":"••••••••", "max_skew_seconds":"301"}})).await?;
+    event(db, page.as_mut(), &manager, &manager_token, json!({"type":"save_webhook", "webhook":{"enabled":"true", "password":"••••••••", "max_skew_seconds":"301"}})).await?;
     require(
         connector
             .webhook_summary(db, &manager, 1)
@@ -391,7 +413,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         .update(LiveRequest {
             db,
             scope: &manager,
-            credential: "connections-proof",
+            credential: &manager_token,
             input: LiveInput::Refresh,
         })
         .await?;
@@ -399,7 +421,14 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         refreshed.html.contains(&received.to_string()),
         "last signed receipt renders through the page clock",
     )?;
-    let unconfirmed = event(db, page.as_mut(), &manager, json!({"type":"remove"})).await?;
+    let unconfirmed = event(
+        db,
+        page.as_mut(),
+        &manager,
+        &manager_token,
+        json!({"type":"remove"}),
+    )
+    .await?;
     require(
         unconfirmed
             .html
@@ -410,6 +439,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         db,
         page.as_mut(),
         &manager,
+        &manager_token,
         json!({"type":"request_remove"}),
     )
     .await?;
@@ -417,7 +447,14 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         requested.html.contains("people-connections-remove-confirm"),
         "remove opens ConfirmDialog",
     )?;
-    event(db, page.as_mut(), &manager, json!({"type":"cancel_remove"})).await?;
+    event(
+        db,
+        page.as_mut(),
+        &manager,
+        &manager_token,
+        json!({"type":"cancel_remove"}),
+    )
+    .await?;
     require(
         connector.status(db, &manager, 1).await?.state == ConnectionState::Enabled,
         "cancel leaves connection intact",
@@ -426,6 +463,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         db,
         page.as_mut(),
         &manager,
+        &manager_token,
         json!({"type":"request_remove"}),
     )
     .await?;
@@ -438,7 +476,14 @@ pub async fn connections_page_walkthrough() -> Result<()> {
             Some(bilibi_authz::grants::Direct::Deny),
         )
         .await?;
-    let denied = event(db, page.as_mut(), &manager, json!({"type":"remove"})).await?;
+    let denied = event(
+        db,
+        page.as_mut(),
+        &manager,
+        &manager_token,
+        json!({"type":"remove"}),
+    )
+    .await?;
     require(
         denied
             .html
@@ -484,10 +529,18 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         db,
         page.as_mut(),
         &manager,
+        &manager_token,
         json!({"type":"request_remove"}),
     )
     .await?;
-    let removed = event(db, page.as_mut(), &manager, json!({"type":"remove"})).await?;
+    let removed = event(
+        db,
+        page.as_mut(),
+        &manager,
+        &manager_token,
+        json!({"type":"remove"}),
+    )
+    .await?;
     require(
         removed.html.contains("Connection removed.")
             && connector.status(db, &manager, 1).await?.state == ConnectionState::Disconnected,
@@ -498,6 +551,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         db,
         page.as_mut(),
         &manager,
+        &manager_token,
         json!({"type":"configure", "provider_id":"people.native"}),
     )
     .await?;
@@ -505,11 +559,13 @@ pub async fn connections_page_walkthrough() -> Result<()> {
         db,
         page.as_mut(),
         &manager,
+        &manager_token,
         json!({"type":"set_enabled", "enabled":"true"}),
     )
     .await?;
-    event(db, page.as_mut(), &manager, json!({"type":"save_webhook", "webhook":{"enabled":"true", "password":secret, "max_skew_seconds":"300"}})).await?;
+    event(db, page.as_mut(), &manager, &manager_token, json!({"type":"save_webhook", "webhook":{"enabled":"true", "password":secret, "max_skew_seconds":"300"}})).await?;
     notice(db, &services, &secret).await?;
+    users.logout(db, &manager_token, &manager.csrf).await?;
     println!("KC2 page walkthrough complete");
     Ok(())
 }

@@ -379,17 +379,29 @@ impl Connector {
         let mut tx = self
             .begin(client, scope, "people-connector.resolve_issue")
             .await?;
-        require_writable(&tx, scope, company).await?;
+        self.resolve_issue_in(&mut tx, scope, company, issue_id)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub(crate) async fn resolve_issue_in(
+        &self,
+        tx: &mut MutationTransaction<'_>,
+        scope: &Scope,
+        company: i64,
+        issue_id: i64,
+    ) -> Result<()> {
+        let company = authorize(tx.sql(), scope, company).await?;
+        require_writable(tx, scope, company).await?;
         let current =
-            Status::from_workforce(people::company(&self.ports, &tx, scope, company).await?)?;
+            Status::from_workforce(people::company(&self.ports, tx.sql(), scope, company).await?)?;
         let (c, _) = self.connection_provider(tx.sql(), scope, company).await?;
         require_mapping(&c, &current)?;
         let raw = tx.sql().query_opt(
             "SELECT to_jsonb(i) FROM people_connector_reconciliation_issues i WHERE tenant_id=$1 AND connection_id=$2 AND id=$3 AND status='open'",
             &[&c.tenant_id,&c.id,&issue_id],
         ).await.map_err(Error::from)?.map(|row|row.get(0)).ok_or(ConnectorError::NotFound)?;
-        resolve(&mut tx, raw).await?;
-        tx.commit().await?;
+        resolve(tx, raw).await?;
         Ok(())
     }
     pub async fn put_sync_policy(
@@ -401,28 +413,38 @@ impl Connector {
     ) -> Result<SyncPolicy> {
         let client = db.get_mut().await.map_err(Error::from)?;
         let company = authorize(&**client, scope, company).await?;
-        let values = [
-            update.page_limit,
-            update.max_age_minutes,
-            update.run_timeout_minutes,
-        ];
-        for ((field, _, min, max), value) in POLICY_FIELDS.into_iter().zip(values) {
-            if value.is_some_and(|v| v < min || v > max) {
-                return Err(ConnectorError::InvalidPolicy(field));
-            }
-        }
+        validate_sync_policy(update)?;
         let mut tx = self
             .begin(client, scope, "people-connector.put_sync_policy")
             .await?;
-        require_writable(&tx, scope, company).await?;
-        Status::from_workforce(people::company(&self.ports, &tx, scope, company).await?)?;
+        let policy = self
+            .put_sync_policy_in(&mut tx, scope, company, update)
+            .await?;
+        tx.commit().await?;
+        Ok(policy)
+    }
+    pub(crate) async fn put_sync_policy_in(
+        &self,
+        tx: &mut MutationTransaction<'_>,
+        scope: &Scope,
+        company: i64,
+        update: SyncPolicyUpdate,
+    ) -> Result<SyncPolicy> {
+        let company = authorize(tx.sql(), scope, company).await?;
+        validate_sync_policy(update)?;
+        require_writable(tx, scope, company).await?;
+        Status::from_workforce(people::company(&self.ports, tx.sql(), scope, company).await?)?;
         // A policy also exists before connection setup. Lock it when present.
         connections::find(tx.sql(), scope.tenant(), company, true).await?;
-        for ((_, key, _, _), value) in POLICY_FIELDS.into_iter().zip(values) {
+        for ((_, key, _, _), value) in POLICY_FIELDS.into_iter().zip([
+            update.page_limit,
+            update.max_age_minutes,
+            update.run_timeout_minutes,
+        ]) {
             if let Some(v) = value {
                 self.settings
                     .put(
-                        &mut tx,
+                        tx,
                         scope,
                         Target::Company(OrganisationId::new(company)?),
                         key,
@@ -431,9 +453,7 @@ impl Connector {
                     .await?;
             }
         }
-        let policy = self.sync_policy(tx.sql(), scope, company).await?;
-        tx.commit().await?;
-        Ok(policy)
+        self.sync_policy(tx.sql(), scope, company).await
     }
     async fn finish_sync(
         &self,
@@ -1068,4 +1088,18 @@ async fn apply(
     run["as_of_at"] = json!(feed.as_of.to_string());
     run["finished_at"] = json!(Timestamp::now().to_string());
     store::decode(store::save(tx, Table::Run, Some(before_run), run).await?)
+}
+
+pub(crate) fn validate_sync_policy(update: SyncPolicyUpdate) -> Result<()> {
+    let values = [
+        update.page_limit,
+        update.max_age_minutes,
+        update.run_timeout_minutes,
+    ];
+    for ((field, _, min, max), value) in POLICY_FIELDS.into_iter().zip(values) {
+        if value.is_some_and(|v| v < min || v > max) {
+            return Err(ConnectorError::InvalidPolicy(field));
+        }
+    }
+    Ok(())
 }
