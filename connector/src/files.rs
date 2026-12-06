@@ -5,7 +5,7 @@ use crate::{
     NATIVE_PROVIDER_ID,
 };
 use bilibi_artifacts::{Operation, Owner, Reference};
-use bilibi_database::{Db, Error};
+use bilibi_database::{Db, Error, MutationTransaction};
 use bilibi_party_ids::OrganisationId;
 use bilibi_settings::{Settings, Target};
 use bilibi_tenancy::{OrganisationDirectory, ProofFuture, Scope};
@@ -32,7 +32,7 @@ pub struct FilePolicy {
     pub stale_minutes: i64,
 }
 impl FilePolicy {
-    fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         (1..=10_485_760).contains(&self.max_bytes)
             && (1..=100_000).contains(&self.max_records)
             && (1..=1440).contains(&self.stale_minutes)
@@ -143,7 +143,24 @@ impl Connector {
         let mut tx = self
             .begin(client, scope, "people-connector.files.policy")
             .await?;
-        require_writable(&tx, scope, company).await?;
+        let saved = self
+            .put_file_policy_in(&mut tx, scope, company, values)
+            .await?;
+        tx.commit().await?;
+        Ok(saved)
+    }
+    pub(crate) async fn put_file_policy_in(
+        &self,
+        tx: &mut MutationTransaction<'_>,
+        scope: &Scope,
+        company: i64,
+        values: FilePolicy,
+    ) -> Result<FilePolicy> {
+        authorize(tx.sql(), scope, company).await?;
+        if !values.valid() {
+            return Err(ConnectorError::InvalidFilePolicy);
+        }
+        require_writable(tx, scope, company).await?;
         connections::find(tx.sql(), scope.tenant(), company, true).await?;
         for (key, value) in KEYS.into_iter().zip([
             json!(values.enabled),
@@ -154,7 +171,7 @@ impl Connector {
         ]) {
             self.settings
                 .put(
-                    &mut tx,
+                    tx,
                     scope,
                     Target::Company(OrganisationId::new(company)?),
                     key,
@@ -162,8 +179,7 @@ impl Connector {
                 )
                 .await?;
         }
-        audit(&tx, "people-connector.files.policy", company, json!({})).await?;
-        tx.commit().await?;
+        audit(tx, "people-connector.files.policy", company, json!({})).await?;
         Ok(values)
     }
     async fn file_gate<'a, C: GenericClient + Sync>(

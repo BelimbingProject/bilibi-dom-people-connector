@@ -414,3 +414,9 @@ mod click_through;
 pub async fn click_through(url: &str) -> std::result::Result<(), Box<dyn std::error::Error>> {
     click_through::run(url).await
 }
+
+// Page-write migration parity: browser PageContracts and AI Connect share the same operations.
+mod page_parity;
+pub async fn page_parity(url: &str) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    page_parity::run(url).await
+}

@@ -1,6 +1,7 @@
 //! Bilimbi Connector.Web.BackupsLive. Preview and confirmation remain on the server.
-use crate::{BackupPolicyUpdate, BackupPreview, BackupSummary, Connector, ConnectorError, MANAGE};
+use crate::{BackupPreview, BackupSummary, Connector, ConnectorError, MANAGE};
 use askama::Template;
+use bilibi_agent_api::page::PageContracts;
 use bilibi_database::{Db, Error, Result};
 use bilibi_datetime::{DisplayContext, DisplayPolicy, Format, Precision};
 use bilibi_module_registry::{
@@ -32,7 +33,17 @@ macro_rules! provenance {
     };
 }
 inventory::submit! {Contribution::new(ROUTES,"people_connector/connector.backups",provenance!(),&Route{ company_scope: bilibi_module_registry::contributions::CompanyScope::Tenant,method:Method::Get,path:PATH,service:PAGE_ID,operation:"backups",access:Access::Capability(MANAGE),framed:true})}
-inventory::submit! {Contribution::new(PAGE_WRITES,PAGE_ID,provenance!(),&PageWrites{service:PAGE_ID,contracts:&[],pending:Pending::Events{events:&["save_policy","backup","preview","request_restore","restore","recover","purge","retry_purge"],reason:"Bilimbi backup facade writes; operation contracts are a separate port slice."}})}
+inventory::submit! {Contribution::new(PAGE_WRITES,PAGE_ID,provenance!(),&PageWrites{
+    service:PAGE_ID,
+    contracts:&[
+        ("save_policy", crate::agent::SAVE_BACKUP_POLICY),
+    ],
+    pending:Pending::Temporary{
+        events:&["backup","preview","restore","recover","purge","retry_purge"],
+        reason:"Backup snapshots, artifact reads or cleanup, and multi-transaction recovery run outside a single contract transaction.",
+        issue:"https://github.com/BelimbingProject/bilibi/issues/1011",
+    },
+})}
 pub(crate) fn pages_service(
     services: &Services,
 ) -> bilibi_module_registry::Result<Arc<dyn std::any::Any + Send + Sync>> {
@@ -41,6 +52,7 @@ pub(crate) fn pages_service(
 #[derive(Clone)]
 struct Pages {
     connector: Arc<Connector>,
+    contracts: Arc<PageContracts>,
     display: Arc<DisplayPolicy>,
     locales: Arc<bilibi_locale::Locales>,
     settings: Arc<bilibi_settings::Settings>,
@@ -49,6 +61,7 @@ impl Pages {
     fn new(services: &Services) -> bilibi_module_registry::Result<Self> {
         Ok(Self {
             connector: services.get(crate::SERVICE)?,
+            contracts: services.get(bilibi_agent_api::page::SERVICE)?,
             display: services.get("base/datetime.display")?,
             locales: services.get("base/locale.locales")?,
             settings: services.get("base/settings.store")?,
@@ -195,7 +208,13 @@ impl State {
             Err(e) => (message_for(&e), StatusKind::Error),
         });
     }
-    async fn event(&mut self, db: &mut Db, scope: &Scope, payload: &Value) -> Result<()> {
+    async fn event(
+        &mut self,
+        db: &mut Db,
+        scope: &Scope,
+        credential: &str,
+        payload: &Value,
+    ) -> Result<()> {
         let event = payload["type"].as_str().unwrap_or("");
         match event {
             "clear-flash" => {
@@ -278,24 +297,28 @@ impl State {
                 }
                 let field = values.get("field").map(String::as_str).unwrap_or("");
                 let value = values.get("value").and_then(|v| v.parse::<i64>().ok());
-                let update = match (field, value) {
-                    ("retention_days", Some(n)) => Some(BackupPolicyUpdate {
-                        retention_days: Some(n),
-                        ..Default::default()
-                    }),
-                    ("preview_minutes", Some(n)) => Some(BackupPolicyUpdate {
-                        preview_minutes: Some(n),
-                        ..Default::default()
-                    }),
+                let input = match (field, value) {
+                    ("retention_days", Some(n)) => {
+                        Some(serde_json::json!({"company_id": company, "retention_days": n}))
+                    }
+                    ("preview_minutes", Some(n)) => {
+                        Some(serde_json::json!({"company_id": company, "preview_minutes": n}))
+                    }
                     _ => None,
                 };
-                let result = match update {
-                    Some(update) => {
-                        self.pages
-                            .connector
-                            .backups()
-                            .configure(db, scope, company, update)
-                            .await
+                let result = match input {
+                    Some(input) => {
+                        crate::agent::submit(
+                            &self.pages.contracts.clone(),
+                            db,
+                            scope,
+                            credential,
+                            PAGE_ID,
+                            "save_policy",
+                            crate::agent::SAVE_BACKUP_POLICY,
+                            input,
+                        )
+                        .await?
                     }
                     None => Err(ConnectorError::InvalidBackupPolicy),
                 };
@@ -808,7 +831,10 @@ impl LiveState<Scope, Error> for State {
     fn update<'a>(&'a mut self, request: LiveRequest<'a, Scope>) -> LiveFuture<'a, Error> {
         Box::pin(async move {
             match request.input {
-                LiveInput::Event(payload) => self.event(request.db, request.scope, payload).await?,
+                LiveInput::Event(payload) => {
+                    self.event(request.db, request.scope, request.credential, payload)
+                        .await?
+                }
                 LiveInput::Params(query) => self.select(request.db, request.scope, query).await?,
                 LiveInput::Refresh => self.refresh(request.db, request.scope).await,
             }

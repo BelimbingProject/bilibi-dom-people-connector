@@ -121,7 +121,7 @@ impl Kind {
     }
 }
 impl Connector {
-    async fn retention_values(
+    pub(crate) async fn retention_values(
         &self,
         client: &(impl GenericClient + Sync),
         scope: &Scope,
@@ -172,27 +172,32 @@ impl Connector {
     ) -> Result<RetentionPolicy> {
         let client = db.get_mut().await.map_err(Error::from)?;
         authorize(&**client, scope, company).await?;
-        for (field, value) in changes {
-            let Some((_, _, _, max, nullable)) = RETENTION_FIELDS.iter().find(|f| f.0 == field)
-            else {
-                return Err(ConnectorError::InvalidRetentionPolicy);
-            };
-            if !(value.is_null() && *nullable
-                || value.as_i64().is_some_and(|v| (1..=*max).contains(&v)))
-            {
-                return Err(ConnectorError::InvalidRetentionPolicy);
-            }
-        }
+        validate_retention_changes(changes)?;
         let mut tx = self
             .begin(client, scope, "people-connector.retention.policy")
             .await?;
-        require_writable(&tx, scope, company).await?;
+        let policy = self
+            .put_retention_policy_in(&mut tx, scope, company, changes)
+            .await?;
+        tx.commit().await?;
+        Ok(policy)
+    }
+    pub(crate) async fn put_retention_policy_in(
+        &self,
+        tx: &mut MutationTransaction<'_>,
+        scope: &Scope,
+        company: i64,
+        changes: &serde_json::Map<String, Value>,
+    ) -> Result<RetentionPolicy> {
+        authorize(tx.sql(), scope, company).await?;
+        validate_retention_changes(changes)?;
+        require_writable(tx, scope, company).await?;
         connections::find(tx.sql(), scope.tenant(), company, true).await?;
         for (field, key, _, _, _) in RETENTION_FIELDS {
             if let Some(value) = changes.get(field) {
                 self.settings
                     .put(
-                        &mut tx,
+                        tx,
                         scope,
                         Target::Company(OrganisationId::new(company)?),
                         key,
@@ -202,16 +207,14 @@ impl Connector {
             }
         }
         action(
-            &tx,
+            tx,
             "people-connector.retention.policy",
             company,
             json!({"fields":changes.keys().collect::<Vec<_>>()}),
             false,
         )
         .await?;
-        let policy = self.retention_values(tx.sql(), scope, company).await?;
-        tx.commit().await?;
-        Ok(policy)
+        self.retention_values(tx.sql(), scope, company).await
     }
     /// Every candidate commits separately. Failed rows are held so later batches can advance.
     pub async fn purge(&self, db: &mut Db, scope: &Scope, company: i64) -> Result<PurgeResult> {
@@ -414,6 +417,20 @@ async fn candidates(
         .map(|r| r.get(0))
         .collect())
 }
+pub(crate) fn validate_retention_changes(changes: &serde_json::Map<String, Value>) -> Result<()> {
+    for (field, value) in changes {
+        let Some((_, _, _, max, nullable)) = RETENTION_FIELDS.iter().find(|f| f.0 == field) else {
+            return Err(ConnectorError::InvalidRetentionPolicy);
+        };
+        if !(value.is_null() && *nullable
+            || value.as_i64().is_some_and(|v| (1..=*max).contains(&v)))
+        {
+            return Err(ConnectorError::InvalidRetentionPolicy);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn action(
     tx: &MutationTransaction<'_>,
     event: &str,

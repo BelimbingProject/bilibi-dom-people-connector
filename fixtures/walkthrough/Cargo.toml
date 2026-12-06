@@ -48,3 +48,8 @@ bilibi-ui.workspace = true
 
 # KA1: the real adapter, exercised against mounted People and a fault-injection port.
 bilibi-people-connector-native-people-adapter = { path = "../../native_people_adapter" }
+
+# Browser/AI parity walkthrough for migrated page writes.
+bilibi-agent.workspace = true
+bilibi-agent-api.workspace = true
+bilibi-user.workspace = true

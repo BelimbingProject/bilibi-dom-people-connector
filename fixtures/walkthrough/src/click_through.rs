@@ -7,6 +7,7 @@ use bilibi_module_registry::Services;
 use bilibi_people_connector_connector::{Connector, MANAGE, SERVICE};
 use bilibi_tenancy::{Authentication, Scope};
 use bilibi_ui::page::{LiveBody, LiveInput, LiveRequest, LiveState, PageRequest, PageService};
+use bilibi_user::UserService;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
 
@@ -46,13 +47,14 @@ async fn event(
     db: &mut bilibi_database::Db,
     page: &mut dyn LiveState<Scope, Error>,
     scope: &Scope,
+    credential: &str,
     payload: Value,
 ) -> Result<LiveBody> {
     Ok(page
         .update(LiveRequest {
             db,
             scope,
-            credential: "KU1 disposable proof",
+            credential,
             input: LiveInput::Event(&payload),
         })
         .await?)
@@ -86,9 +88,20 @@ pub(super) async fn run(url: &str) -> Result<()> {
     let admin = auth
         .authenticate(&**client, 1, 4, "KU1 proof".into())
         .await?;
-    let manager = auth
-        .authenticate(&**client, 1, 1, "KU1 proof".into())
-        .await?;
+    let users = services.get::<UserService>("core/user.accounts")?;
+    let login = users
+        .login(
+            db,
+            "manager@example.test",
+            bilibi_walkthrough_fixture::PASSWORD,
+        )
+        .await
+        .map_err(|_| "manager login refused")?;
+    let token = login.token;
+    let manager = {
+        let client = db.get().await?;
+        users.sessions.check(&**client, &token).await?
+    };
     let grants = services.get::<Grants>("base/authz.grants")?;
     let connector = services.get::<Connector>(SERVICE)?;
 
@@ -96,7 +109,14 @@ pub(super) async fn run(url: &str) -> Result<()> {
     for operation in ["connections", "files", "operations", "backups"] {
         for company in ["", "invalid", "100", "999999"] {
             let mut page = mount(db, &services, &manager, operation, company).await?;
-            let result = event(db, page.as_mut(), &manager, json!({"type":"clear-flash"})).await?;
+            let result = event(
+                db,
+                page.as_mut(),
+                &manager,
+                &token,
+                json!({"type":"clear-flash"}),
+            )
+            .await?;
             prove(
                 result.query.get("company_id").is_some_and(String::is_empty)
                     && result.html.contains("value=\"\" selected")
@@ -108,7 +128,7 @@ pub(super) async fn run(url: &str) -> Result<()> {
                 .update(LiveRequest {
                     db,
                     scope: &manager,
-                    credential: "KU1 disposable proof",
+                    credential: &token,
                     input: LiveInput::Params(&result.query),
                 })
                 .await?;
@@ -123,7 +143,14 @@ pub(super) async fn run(url: &str) -> Result<()> {
     }
     let mut files = mount(db, &services, &manager, "files", "100").await?;
     let before = connector.file_summary(db, &manager, 1).await?.records.len();
-    let result = event(db, files.as_mut(), &manager, json!({"type":"export"})).await?;
+    let result = event(
+        db,
+        files.as_mut(),
+        &manager,
+        &token,
+        json!({"type":"export"}),
+    )
+    .await?;
     prove(
         result
             .html
@@ -136,6 +163,7 @@ pub(super) async fn run(url: &str) -> Result<()> {
         db,
         backups.as_mut(),
         &manager,
+        &token,
         json!({"type":"clear-flash"}),
     )
     .await?;
@@ -149,6 +177,7 @@ pub(super) async fn run(url: &str) -> Result<()> {
         db,
         backups.as_mut(),
         &manager,
+        &token,
         json!({"type":"select_company","company_id":"2"}),
     )
     .await?;
@@ -156,6 +185,7 @@ pub(super) async fn run(url: &str) -> Result<()> {
         db,
         backups.as_mut(),
         &manager,
+        &token,
         json!({"type":"save_policy","id":"1","field":"preview_minutes","value":"59"}),
     )
     .await?;
@@ -179,6 +209,7 @@ pub(super) async fn run(url: &str) -> Result<()> {
         db,
         backups.as_mut(),
         &manager,
+        &token,
         json!({"type":"save_policy","id":"2","field":"preview_minutes","value":"59"}),
     )
     .await?;
@@ -196,6 +227,7 @@ pub(super) async fn run(url: &str) -> Result<()> {
         db,
         backups.as_mut(),
         &manager,
+        &token,
         json!({"type":"save_policy","id":"2","field":"preview_minutes","value":"61"}),
     )
     .await?;
@@ -247,7 +279,7 @@ pub(super) async fn run(url: &str) -> Result<()> {
                 Some(bilibi_authz::grants::Direct::Deny),
             )
             .await?;
-        let result = event(db, page.as_mut(), &manager, payload).await;
+        let result = event(db, page.as_mut(), &manager, &token, payload).await;
         grants
             .set_direct(
                 db,
@@ -264,5 +296,6 @@ pub(super) async fn run(url: &str) -> Result<()> {
             &format!("{operation} refuses a revoked manager without a fatal live error"),
         )?;
     }
+    users.logout(db, &token, &manager.csrf).await?;
     Ok(())
 }

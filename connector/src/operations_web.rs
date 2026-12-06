@@ -1,6 +1,7 @@
 //! Mirrors Bilimbi Connector.Web.OperationsLive, using shared live and table controls.
-use crate::{Connector, DoctorReport, PurgeResult, RetentionPolicy, MANAGE, RETENTION_FIELDS};
+use crate::{Connector, FindingState, PurgeResult, RetentionPolicy, MANAGE, RETENTION_FIELDS};
 use askama::Template;
+use bilibi_agent_api::page::PageContracts;
 use bilibi_database::{Db, Error, Result};
 use bilibi_datetime::{DisplayContext, DisplayPolicy, Format, Precision};
 use bilibi_module_registry::{
@@ -17,6 +18,7 @@ use bilibi_ui::{
     EmptyState, Fact, Facts, Field, FlashMap, FlexRow, FlexTable, Form, Html, InlineEdit,
     InlineField, InputKind, Instant, ListColumns, ListSpec, ListState, StatusKind,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
 pub(crate) const PAGE_ID: &str = "people_connector/connector.operations_pages";
@@ -25,6 +27,7 @@ pub(crate) fn pages_service(
 ) -> bilibi_module_registry::Result<Arc<dyn std::any::Any + Send + Sync>> {
     Ok(Arc::new(PageService(Arc::new(Pages {
         connector: services.get(crate::SERVICE)?,
+        contracts: services.get(bilibi_agent_api::page::SERVICE)?,
         display: services.get("base/datetime.display")?,
         locales: services.get("base/locale.locales")?,
     }))))
@@ -39,19 +42,48 @@ macro_rules! provenance {
     };
 }
 inventory::submit! {Contribution::new(ROUTES,"people_connector/connector.operations",provenance!(),&Route{ company_scope: bilibi_module_registry::contributions::CompanyScope::Tenant,method:Method::Get,path:"/integrations/people/operations",service:PAGE_ID,operation:"operations",access:Access::Capability(MANAGE),framed:true})}
-inventory::submit! {Contribution::new(PAGE_WRITES,PAGE_ID,provenance!(),&PageWrites{service:PAGE_ID,contracts:&[],pending:Pending::Events{events:&["run_doctor","save_policy","purge"],reason:"Bilimbi doctor and retention facade writes; operation contracts are a separate port slice."}})}
+inventory::submit! {Contribution::new(PAGE_WRITES,PAGE_ID,provenance!(),&PageWrites{
+    service:PAGE_ID,
+    contracts:&[
+        ("run_doctor", crate::agent::RUN_DOCTOR),
+        ("save_policy", crate::agent::SAVE_RETENTION_POLICY),
+    ],
+    pending:Pending::Temporary{
+        events:&["purge"],
+        reason:"Retention cleanup commits each candidate across separate transactions and deletes private artifacts outside a single contract transaction.",
+        issue:"https://github.com/BelimbingProject/bilibi/issues/1011",
+    },
+})}
 #[derive(Clone)]
 struct Pages {
     connector: Arc<Connector>,
+    contracts: Arc<PageContracts>,
     display: Arc<DisplayPolicy>,
     locales: Arc<bilibi_locale::Locales>,
+}
+#[derive(Deserialize)]
+struct FindingView {
+    code: String,
+    state: FindingState,
+    title: String,
+    action: String,
+    count: Option<i64>,
+    #[serde(default, with = "crate::sync_types::optional_instant")]
+    at: Option<jiff::Timestamp>,
+}
+#[derive(Deserialize)]
+struct DoctorReportView {
+    #[serde(with = "crate::sync_types::instant")]
+    checked_at: jiff::Timestamp,
+    checks: Vec<FindingView>,
+    healthy: bool,
 }
 struct State {
     pages: Pages,
     company: Option<i64>,
     companies: Vec<NamedOrganisation>,
     policy: Option<RetentionPolicy>,
-    report: Option<DoctorReport>,
+    report: Option<DoctorReportView>,
     purge_result: Option<PurgeResult>,
     pending_purge: bool,
     columns: ListColumns,
@@ -159,7 +191,13 @@ impl State {
             None => None,
         };
     }
-    async fn event(&mut self, db: &mut Db, scope: &Scope, payload: &Value) -> Result<()> {
+    async fn event(
+        &mut self,
+        db: &mut Db,
+        scope: &Scope,
+        credential: &str,
+        payload: &Value,
+    ) -> Result<()> {
         let event = payload["type"].as_str().unwrap_or("");
         let values = params::string_values_checked(payload, params::FIELD_LIMIT)
             .map_err(bilibi_database::Error::refused)?;
@@ -204,16 +242,33 @@ impl State {
             return Ok(());
         }
         match event {
-            "run_doctor" => match self.pages.connector.run_doctor(db, scope, company).await {
-                Ok(report) => {
-                    self.report = Some(report);
-                    self.flash = Some(("Health check recorded.".into(), StatusKind::Success))
+            "run_doctor" => {
+                let result = crate::agent::submit(
+                    &self.pages.contracts.clone(),
+                    db,
+                    scope,
+                    credential,
+                    PAGE_ID,
+                    "run_doctor",
+                    crate::agent::RUN_DOCTOR,
+                    json!({"company_id": company}),
+                )
+                .await?
+                .and_then(|value| {
+                    serde_json::from_value::<DoctorReportView>(value)
+                        .map_err(|_| crate::ConnectorError::Failed(Error::Internal))
+                });
+                match result {
+                    Ok(report) => {
+                        self.report = Some(report);
+                        self.flash = Some(("Health check recorded.".into(), StatusKind::Success))
+                    }
+                    Err(e) => {
+                        self.report = None;
+                        self.flash = Some((message(&e), StatusKind::Error))
+                    }
                 }
-                Err(e) => {
-                    self.report = None;
-                    self.flash = Some((message(&e), StatusKind::Error))
-                }
-            },
+            }
             "save_policy" => {
                 // A delayed inline edit belongs to the company where editing began.
                 // The form's ID can refuse a stale event; it never chooses the target.
@@ -224,7 +279,9 @@ impl State {
                 }
                 let field = values.get("field").map(String::as_str).unwrap_or("");
                 let value = values.get("value").map(String::as_str).unwrap_or("");
-                let parsed = if value.is_empty() {
+                let parsed = if !RETENTION_FIELDS.iter().any(|f| f.0 == field) {
+                    Err(crate::ConnectorError::InvalidRetentionPolicy)
+                } else if value.is_empty() {
                     Ok(Value::Null)
                 } else {
                     value
@@ -233,17 +290,21 @@ impl State {
                         .map_err(|_| crate::ConnectorError::InvalidRetentionPolicy)
                 };
                 let result = match parsed {
-                    Ok(value) => {
-                        self.pages
-                            .connector
-                            .put_retention_policy(
-                                db,
-                                scope,
-                                company,
-                                &serde_json::Map::from_iter([(field.to_owned(), value)]),
-                            )
-                            .await
-                    }
+                    Ok(value) => crate::agent::submit(
+                        &self.pages.contracts.clone(),
+                        db,
+                        scope,
+                        credential,
+                        PAGE_ID,
+                        "save_policy",
+                        crate::agent::SAVE_RETENTION_POLICY,
+                        json!({"company_id": company, field: value}),
+                    )
+                    .await?
+                    .and_then(|v| {
+                        serde_json::from_value::<RetentionPolicy>(v)
+                            .map_err(|_| crate::ConnectorError::InvalidRetentionPolicy)
+                    }),
                     Err(e) => Err(e),
                 };
                 match result {
@@ -321,8 +382,8 @@ impl State {
                     .checks
                     .iter()
                     .map(|f| {
-                        FlexRow::new(f.code)
-                            .cell("title", Cell::text(f.title))
+                        FlexRow::new(&f.code)
+                            .cell("title", Cell::text(&f.title))
                             .cell("state", Cell::text(f.state.label()))
                             .cell(
                                 "count",
@@ -333,7 +394,7 @@ impl State {
                                 f.at.map(|t| Cell::instant(self.instant(t)))
                                     .unwrap_or_else(|| Cell::text("—")),
                             )
-                            .cell("action", Cell::text(f.action))
+                            .cell("action", Cell::text(&f.action))
                     })
                     .collect();
                 let mut table =
@@ -599,7 +660,10 @@ impl LiveState<Scope, Error> for State {
     fn update<'a>(&'a mut self, request: LiveRequest<'a, Scope>) -> LiveFuture<'a, Error> {
         Box::pin(async move {
             match request.input {
-                LiveInput::Event(payload) => self.event(request.db, request.scope, payload).await?,
+                LiveInput::Event(payload) => {
+                    self.event(request.db, request.scope, request.credential, payload)
+                        .await?
+                }
                 LiveInput::Params(query) => self.select(request.db, request.scope, query).await?,
                 LiveInput::Refresh => self.refresh(request.db, request.scope).await,
             }
