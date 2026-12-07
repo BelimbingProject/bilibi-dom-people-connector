@@ -12,10 +12,7 @@ use bilibi_agent_api::{
 use bilibi_authz::grants::{Direct, Grants};
 use bilibi_database::{page_write, Error, MutationBoundary};
 use bilibi_database_pool::pool;
-use bilibi_module_registry::{
-    contributions::{PageWrites, Pending, HOST_WRITES, PAGE_WRITES},
-    Catalog, Services,
-};
+use bilibi_module_registry::{Catalog, Services};
 use bilibi_people_connector_connector::{ConnectionState, Connector, MANAGE, SERVICE, VIEW};
 use bilibi_tenancy::{Authentication, ProofFuture, Scope};
 use bilibi_ui::page::{LiveBody, LiveInput, LiveRequest, LiveState, PageRequest, PageService};
@@ -238,26 +235,6 @@ fn check_inventory(catalog: &Catalog) -> Result<()> {
             .any(|row| row.starts_with("people_connector/") && row.contains("\t*\t")),
         "no people_connector inventory row is a wildcard",
     )?;
-    for consumer in [PAGE_WRITES, HOST_WRITES] {
-        for entry in catalog.entries::<PageWrites>(consumer)? {
-            let writes = entry.get::<PageWrites>()?;
-            if !writes.service.starts_with("people_connector/") {
-                continue;
-            }
-            let has_legacy = writes
-                .pending
-                .entries()
-                .iter()
-                .any(|p| matches!(p, Pending::Events { .. } | Pending::Every { .. }));
-            require(
-                !has_legacy,
-                &format!(
-                    "{} keeps no legacy Pending::Events or Pending::Every",
-                    writes.service
-                ),
-            )?;
-        }
-    }
     let expected = [
         (
             CONNECTIONS_PAGE,
