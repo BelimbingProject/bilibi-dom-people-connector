@@ -55,9 +55,6 @@ impl WriteHandler for SaveSyncPolicy {
     fn owner(&self) -> &'static str {
         MODULE
     }
-    fn requires_work_company(&self) -> bool {
-        false
-    }
     fn audit_as_operation(&self) -> bool {
         true
     }
@@ -135,9 +132,6 @@ impl WriteHandler for RunDoctor {
     fn owner(&self) -> &'static str {
         MODULE
     }
-    fn requires_work_company(&self) -> bool {
-        false
-    }
     fn audit_as_operation(&self) -> bool {
         true
     }
@@ -202,9 +196,6 @@ impl WriteHandler for SaveRetentionPolicy {
     fn owner(&self) -> &'static str {
         MODULE
     }
-    fn requires_work_company(&self) -> bool {
-        false
-    }
     fn audit_as_operation(&self) -> bool {
         true
     }
@@ -265,9 +256,6 @@ pub(super) struct SaveFilePolicy;
 impl WriteHandler for SaveFilePolicy {
     fn owner(&self) -> &'static str {
         MODULE
-    }
-    fn requires_work_company(&self) -> bool {
-        false
     }
     fn audit_as_operation(&self) -> bool {
         true
@@ -341,9 +329,6 @@ pub(super) struct SaveBackupPolicy;
 impl WriteHandler for SaveBackupPolicy {
     fn owner(&self) -> &'static str {
         MODULE
-    }
-    fn requires_work_company(&self) -> bool {
-        false
     }
     fn audit_as_operation(&self) -> bool {
         true

@@ -42,9 +42,6 @@ impl WriteHandler for ConfigureConnection {
     fn owner(&self) -> &'static str {
         MODULE
     }
-    fn requires_work_company(&self) -> bool {
-        false
-    }
     fn audit_as_operation(&self) -> bool {
         true
     }
@@ -139,9 +136,6 @@ impl WriteHandler for SetEnabled {
     fn owner(&self) -> &'static str {
         MODULE
     }
-    fn requires_work_company(&self) -> bool {
-        false
-    }
     fn audit_as_operation(&self) -> bool {
         true
     }
@@ -223,9 +217,6 @@ impl WriteHandler for RemoveConnection {
     fn owner(&self) -> &'static str {
         MODULE
     }
-    fn requires_work_company(&self) -> bool {
-        false
-    }
     fn audit_as_operation(&self) -> bool {
         true
     }
@@ -282,9 +273,6 @@ pub(super) struct ResolveIssue;
 impl WriteHandler for ResolveIssue {
     fn owner(&self) -> &'static str {
         MODULE
-    }
-    fn requires_work_company(&self) -> bool {
-        false
     }
     fn audit_as_operation(&self) -> bool {
         true
