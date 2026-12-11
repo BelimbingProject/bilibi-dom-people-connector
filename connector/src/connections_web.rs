@@ -79,7 +79,6 @@ pub(crate) fn pages_service(
         contracts: services.get(bilibi_agent_api::page::SERVICE)?,
         display: services.get("base/datetime.display")?,
         locales: services.get("base/locale.locales")?,
-        settings: services.get("base/settings.store")?,
     }))))
 }
 #[derive(Clone)]
@@ -89,7 +88,6 @@ struct Pages {
     contracts: Arc<PageContracts>,
     display: Arc<DisplayPolicy>,
     locales: Arc<bilibi_locale::Locales>,
-    settings: Arc<bilibi_settings::Settings>,
 }
 struct Company {
     record: NamedOrganisation,
@@ -110,7 +108,6 @@ struct State {
     list: ListState,
     issues_list: ListState,
     display: DisplayContext,
-    instance_banner: Html,
     flash: Option<(String, StatusKind)>,
     form_error: Option<(String, String)>,
 }
@@ -183,7 +180,6 @@ impl State {
             list: list(query, "", COMPANY_COLUMNS)?,
             issues_list: list(query, "issues_", ISSUE_COLUMNS)?,
             display: DisplayContext::anonymous(),
-            instance_banner: Html::EMPTY,
             flash: None,
             form_error: None,
         };
@@ -254,10 +250,6 @@ impl State {
                 locale,
             )
             .await?;
-        self.instance_banner = bilibi_system::Instance::resolve(&self.pages.settings, &**client)
-            .await?
-            .banner("people-connections-instance", "mb-3")
-            .map_err(|_| Error::Internal)?;
         self.companies.clear();
         for record in companies {
             let status = self
@@ -824,7 +816,7 @@ impl State {
             } else {
                 "Its synchronised records, signing secret and notification history are deleted. People records are not changed. You can connect again later."
             };
-            let mut body = self.instance_banner.clone();
+            let mut body = Html::EMPTY;
             body.push(&render(ConfirmDialog {
                 id: "people-connections-remove-confirm",
                 consequence: &consequence,
