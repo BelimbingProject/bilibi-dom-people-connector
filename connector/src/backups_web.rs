@@ -55,7 +55,6 @@ struct Pages {
     contracts: Arc<PageContracts>,
     display: Arc<DisplayPolicy>,
     locales: Arc<bilibi_locale::Locales>,
-    settings: Arc<bilibi_settings::Settings>,
 }
 impl Pages {
     fn new(services: &Services) -> bilibi_module_registry::Result<Self> {
@@ -64,7 +63,6 @@ impl Pages {
             contracts: services.get(bilibi_agent_api::page::SERVICE)?,
             display: services.get("base/datetime.display")?,
             locales: services.get("base/locale.locales")?,
-            settings: services.get("base/settings.store")?,
         })
     }
 }
@@ -82,7 +80,6 @@ struct State {
     flash: Option<(String, StatusKind)>,
     display: DisplayContext,
     commits: CommitStates,
-    instance_banner: Html,
 }
 fn columns(id: &str, fields: &[(&str, &str)]) -> Result<ListColumns> {
     ListColumns::mount(
@@ -141,7 +138,6 @@ impl State {
             flash: None,
             display: DisplayContext::anonymous(),
             commits: CommitStates::default(),
-            instance_banner: Html::EMPTY,
         };
         state.select(db, scope, query).await?;
         Ok(state)
@@ -163,10 +159,6 @@ impl State {
         } else {
             self.companies.first().map(|c| c.id.get())
         };
-        self.instance_banner = bilibi_system::Instance::resolve(&self.pages.settings, &**client)
-            .await?
-            .banner("people-backups-instance", "mb-3")
-            .map_err(|_| Error::Internal)?;
         let locale = self
             .pages
             .locales
@@ -276,13 +268,6 @@ impl State {
                 StatusKind::Error,
             ));
             return Ok(());
-        }
-        if matches!(event, "preview" | "request_restore") {
-            self.instance_banner =
-                bilibi_system::Instance::resolve(&self.pages.settings, &**client)
-                    .await?
-                    .banner("people-backups-instance", "mb-3")
-                    .map_err(|_| Error::Internal)?;
         }
         let values = params::string_values_checked(payload, params::FIELD_LIMIT)
             .map_err(bilibi_database::Error::refused)?;
@@ -659,7 +644,7 @@ impl State {
                             )
                     })
                     .collect();
-                let mut body = self.instance_banner.clone();
+                let mut body = Html::EMPTY;
                 body.push(&self.table(
                     "people-backups-preview",
                     &self.changes,
