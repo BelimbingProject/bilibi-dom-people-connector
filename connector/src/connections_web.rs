@@ -1428,7 +1428,6 @@ fn table(
         .sorted(list.sort_by.as_deref(), list.sort_dir);
     table.zoom = columns.zoom;
     table.suggestions = columns.flex_suggestions();
-    table.add_query = &columns.add_query;
     table.event = event;
     table.caption = caption;
     table.actions = true;
