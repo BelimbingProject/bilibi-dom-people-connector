@@ -429,7 +429,6 @@ impl State {
         };
         table.zoom = columns.zoom;
         table.suggestions = columns.flex_suggestions();
-        table.add_query = &columns.add_query;
         table.caption = caption;
         table.actions = actions;
         table.empty = Some(TableEmpty::Content(Html::text(empty)));

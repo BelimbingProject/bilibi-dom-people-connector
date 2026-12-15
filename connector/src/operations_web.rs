@@ -402,7 +402,6 @@ impl State {
                 table.caption = "Health check findings";
                 table.zoom = self.columns.zoom;
                 table.suggestions = self.columns.flex_suggestions();
-                table.add_query = &self.columns.add_query;
                 findings = render(table)?;
                 facts = render(Facts {
                     id: "people-doctor-facts",
@@ -509,7 +508,6 @@ impl State {
                     table.event = "errors_grid";
                     table.zoom = self.errors_columns.zoom;
                     table.suggestions = self.errors_columns.flex_suggestions();
-                    table.add_query = &self.errors_columns.add_query;
                     errors = render(table)?;
                 }
             }
