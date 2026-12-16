@@ -399,6 +399,7 @@ impl State {
                     .collect();
                 let mut table =
                     FlexTable::new("people-doctor-checks", self.columns.flex_columns(), rows);
+                table.framed = false;
                 table.caption = "Health check findings";
                 table.zoom = self.columns.zoom;
                 table.suggestions = self.columns.flex_suggestions();
@@ -504,6 +505,7 @@ impl State {
                         self.errors_columns.flex_columns(),
                         rows,
                     );
+                    table.framed = false;
                     table.caption = "Records retained for retry";
                     table.event = "errors_grid";
                     table.zoom = self.errors_columns.zoom;

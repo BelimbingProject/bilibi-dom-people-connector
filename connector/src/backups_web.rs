@@ -422,6 +422,7 @@ impl State {
         actions: bool,
     ) -> Result<Html> {
         let mut table = FlexTable::new(id, columns.flex_columns(), rows);
+        table.framed = false;
         table.event = match id {
             "people-backups-history" => "history_grid",
             "people-backups-holds" => "holds_grid",
@@ -500,25 +501,31 @@ impl State {
             })?;
             body.push(&Html::text("Backups exclude secrets. Retention is capped by the installation's private artifact retention; configure storage in Operator Settings."));
             content.push(&render(Card {
-                class: "mt-5",
                 title: "Backup policy",
                 body,
                 ..Default::default()
             })?);
             let available = self.pages.connector.people_available();
+            let mut actions = Html::EMPTY;
+            if available {
+                actions.push(&button(
+                    "people-backups-create",
+                    "backup",
+                    "Back up connection",
+                    "Backing up…",
+                    None,
+                )?);
+            }
+            actions.push(&button(
+                "people-backups-purge",
+                "purge",
+                "Clean expired backups",
+                "Cleaning…",
+                None,
+            )?);
             let mut body = render(SectionHeading {
                 title: "Recent backups",
-                actions: if available {
-                    button(
-                        "people-backups-create",
-                        "backup",
-                        "Back up connection",
-                        "Backing up…",
-                        None,
-                    )?
-                } else {
-                    Html::EMPTY
-                },
+                actions,
                 ..Default::default()
             })?;
             if !available {
@@ -569,15 +576,7 @@ impl State {
                 "No backups created. Back up a configured native connection to begin.",
                 true,
             )?);
-            body.push(&button(
-                "people-backups-purge",
-                "purge",
-                "Clean expired backups",
-                "Cleaning…",
-                None,
-            )?);
             content.push(&render(Card {
-                class: "mt-5",
                 body,
                 ..Default::default()
             })?);
@@ -611,7 +610,6 @@ impl State {
                 )?;
                 body.push(&Html::text("Cleanup stopped after repeated failures. Review private storage in Operator Settings, then retry."));
                 content.push(&render(Card {
-                    class: "mt-5",
                     title: "Held cleanup",
                     body,
                     ..Default::default()
@@ -661,7 +659,6 @@ impl State {
                     None,
                 )?);
                 content.push(&render(Card {
-                    class: "mt-5",
                     title: "Restore preview",
                     body,
                     ..Default::default()
