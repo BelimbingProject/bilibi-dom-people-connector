@@ -1036,6 +1036,7 @@ impl State {
             "grid",
             rows.into_iter().map(|(_, row)| row).collect(),
             "No active company is available.",
+            true,
         )
     }
     fn provider_form(&self, status: Option<&Status>) -> Result<Html> {
@@ -1236,6 +1237,7 @@ impl State {
             "issues_grid",
             issue_rows.into_iter().map(|(_, row)| row).collect(),
             "No open issues.",
+            false,
         )?;
         let policy = if self.can_manage {
             let mut body = Html::EMPTY;
@@ -1390,25 +1392,27 @@ impl State {
     }
 }
 fn form(id: &str, event: &str, body: Html, button_id: &str, label: &str) -> Result<Html> {
+    let submit = render(Button {
+        id: button_id,
+        button_type: "submit",
+        body: Html::text(label),
+        working: "Saving…",
+        ..Default::default()
+    })?;
+    let (body, actions) = if event == "configure" {
+        (render(InlineFormRow { body, submit })?, Html::EMPTY)
+    } else {
+        (body, submit)
+    };
     render(Form {
         id,
         event,
-        class: if event == "configure" {
-            "flex flex-wrap items-end gap-3"
-        } else {
-            ""
-        },
         body,
-        actions: render(Button {
-            id: button_id,
-            button_type: "submit",
-            body: Html::text(label),
-            working: "Saving…",
-            ..Default::default()
-        })?,
+        actions,
         ..Default::default()
     })
 }
+#[allow(clippy::too_many_arguments)]
 fn table(
     id: &str,
     caption: &str,
@@ -1417,6 +1421,7 @@ fn table(
     event: &str,
     rows: Vec<FlexRow>,
     empty: &str,
+    framed: bool,
 ) -> Result<Html> {
     let counts = PageCounts::new(list.page, list.page_size, rows.len() as u64);
     let rows = rows
@@ -1426,6 +1431,7 @@ fn table(
         .collect();
     let mut table = FlexTable::new(id, columns.flex_columns(), rows)
         .sorted(list.sort_by.as_deref(), list.sort_dir);
+    table.framed = framed;
     table.zoom = columns.zoom;
     table.suggestions = columns.flex_suggestions();
     table.event = event;
@@ -1509,4 +1515,14 @@ struct DateTime<'a> {
 )]
 struct PolicyFieldsView {
     fields: Html,
+}
+
+#[derive(Template)]
+#[template(
+    source = "<div class=\"flex flex-wrap items-end gap-3\">{{ body }}{{ submit }}</div>",
+    ext = "html"
+)]
+struct InlineFormRow {
+    body: Html,
+    submit: Html,
 }
