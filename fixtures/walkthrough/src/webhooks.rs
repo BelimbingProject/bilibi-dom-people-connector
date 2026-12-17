@@ -132,9 +132,8 @@ impl Request {
         );
     }
     fn signed_tenant(&self) -> Option<i64> {
-        std::str::from_utf8(self.value("x-people-tenant"))
-            .ok()
-            .and_then(|text| text.parse().ok())
+        let bytes = &self.headers.iter().find(|h| h.0 == "x-people-tenant")?.1;
+        std::str::from_utf8(bytes).ok()?.parse().ok()
     }
     fn delivery(&self) -> Delivery<'_> {
         Delivery {
