@@ -149,19 +149,12 @@ impl Request {
         handler: &WebhookService,
         auth: &Authentication,
     ) -> bool {
+        let Some(tenant) = self.signed_tenant() else {
+            return false;
+        };
         let delivery = self.delivery();
-        match handler
-            .0
-            .verify_tenant(db, &delivery, self.signed_tenant())
-            .await
-        {
+        match handler.0.verify(db, &delivery, tenant).await {
             Ok(proof) => {
-                let Some(tenant) = std::str::from_utf8(self.value("x-people-tenant"))
-                    .ok()
-                    .and_then(|text| text.parse().ok())
-                else {
-                    return false;
-                };
                 let Ok(scope) = receiver_scope(db, auth, tenant).await else {
                     return false;
                 };
@@ -573,15 +566,9 @@ pub async fn run(url: &str) -> Outcome {
     let foreign = Request::new(&secret);
     let raw = foreign.delivery();
     let before = counts(db).await?;
+    let signed = foreign.signed_tenant().ok_or("fixture tenant")?;
     expect(
-        handler
-            .0
-            .verify_tenant(db, &raw, foreign.signed_tenant().map(|id| id + 1))
-            .await
-            .is_err()
-            && handler.0.verify_tenant(db, &raw, None).await.is_err()
-            && handler.0.verify(db, &raw).await.is_err()
-            && counts(db).await? == before,
+        handler.0.verify(db, &raw, signed + 1).await.is_err() && counts(db).await? == before,
         "a hostname tenant other than the signed tenant refuses before admission",
     )?;
 
@@ -762,7 +749,7 @@ pub async fn run(url: &str) -> Outcome {
         expect(
             handler
                 .0
-                .verify_tenant(db, &raw, invalid.signed_tenant())
+                .verify(db, &raw, invalid.signed_tenant().ok_or("fixture tenant")?)
                 .await
                 .is_ok(),
             "signature verification happens before JSON decoding",
@@ -787,7 +774,7 @@ pub async fn run(url: &str) -> Outcome {
     let raw = rotation.delivery();
     let proof = handler
         .0
-        .verify_tenant(db, &raw, rotation.signed_tenant())
+        .verify(db, &raw, rotation.signed_tenant().ok_or("fixture tenant")?)
         .await
         .map_err(|_| "verification failed")?;
     connector
@@ -813,7 +800,7 @@ pub async fn run(url: &str) -> Outcome {
     let raw = disabled.delivery();
     let proof = handler
         .0
-        .verify_tenant(db, &raw, disabled.signed_tenant())
+        .verify(db, &raw, disabled.signed_tenant().ok_or("fixture tenant")?)
         .await
         .map_err(|_| "verification failed")?;
     connector

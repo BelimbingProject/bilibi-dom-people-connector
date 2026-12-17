@@ -97,7 +97,7 @@ inventory::submit! {
 // Bilimbi Connector's descriptor-owned `people-native` inbound registration.
 inventory::submit! {
     Contribution::new(bilibi_integration::webhooks::WEBHOOKS, "people_connector/connector.native", provenance!(),
-        &bilibi_integration::webhooks::Webhook { identifier: crate::WEBHOOK_IDENTIFIER, service: crate::WEBHOOK_SERVICE, receives_deliveries: true })
+        &bilibi_integration::webhooks::Webhook { identifier: crate::WEBHOOK_IDENTIFIER, service: crate::WEBHOOK_SERVICE, receives_deliveries: true, default_verified_delivery_limit: None })
 }
 
 // The host seals this principal, named exactly as the public identifier, for

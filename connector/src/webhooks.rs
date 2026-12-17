@@ -218,27 +218,17 @@ struct Claim {
 }
 
 impl WebhookHandler for Connector {
-    /// Admission is [`Self::verify_tenant`]. A caller that omits the hostname
-    /// tenant must not receive a proof.
     fn verify<'a>(
-        &'a self,
-        _db: &'a Db,
-        _delivery: &'a Delivery<'a>,
-    ) -> WebhookFuture<'a, Verified> {
-        Box::pin(async { Err(DeliveryError::Refused) })
-    }
-
-    fn verify_tenant<'a>(
         &'a self,
         db: &'a Db,
         delivery: &'a Delivery<'a>,
-        tenant: Option<i64>,
+        tenant: i64,
     ) -> WebhookFuture<'a, Verified> {
         Box::pin(async move {
             let fields = Fields::parse(delivery)?;
             // Before any credential or connection lookup, and before the host
             // charges this tenant's verified budget.
-            if tenant != Some(fields.tenant) {
+            if tenant != fields.tenant {
                 return Err(DeliveryError::Refused);
             }
             let client = db.get().await.map_err(|_| DeliveryError::Retryable)?;
