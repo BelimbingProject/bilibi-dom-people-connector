@@ -7,7 +7,10 @@
 //! slices (port plan rows KC1 to KC6).
 use crate::contracts::Providers;
 use crate::{Connector, MODULE, SERVICE};
-use bilibi_authz::{CapabilityDefinition as C, VocabularyContribution, VOCABULARY};
+use bilibi_authz::{
+    CapabilityDefinition as C, StandingGrant, SystemPrincipalDefinition, VocabularyContribution,
+    STANDING_GRANTS, VOCABULARY,
+};
 use bilibi_menu::{MenuItem, Requirement, ITEMS};
 use bilibi_module_registry::{Catalog, Contribution, Layer, Module, Provenance, Service};
 use bilibi_ports::Ports;
@@ -94,7 +97,16 @@ inventory::submit! {
 // Bilimbi Connector's descriptor-owned `people-native` inbound registration.
 inventory::submit! {
     Contribution::new(bilibi_integration::webhooks::WEBHOOKS, "people_connector/connector.native", provenance!(),
-        &bilibi_integration::webhooks::Webhook { identifier: crate::WEBHOOK_IDENTIFIER, service: crate::WEBHOOK_SERVICE })
+        &bilibi_integration::webhooks::Webhook { identifier: crate::WEBHOOK_IDENTIFIER, service: crate::WEBHOOK_SERVICE, receives_deliveries: true, default_verified_delivery_limit: None })
+}
+
+// The host seals this principal, named exactly as the public identifier, for
+// each verified delivery. The standing grant is the whole of what it can hold.
+inventory::submit! {
+    Contribution::new(STANDING_GRANTS, crate::WEBHOOK_IDENTIFIER, provenance!(), &StandingGrant {
+        principal: crate::WEBHOOK_IDENTIFIER,
+        capabilities: &[crate::WEBHOOK_INGEST],
+    })
 }
 
 // The policy is owner-encrypted on the connection row. Keep ciphertext out of
@@ -112,9 +124,12 @@ inventory::submit! {
     Contribution::new(VOCABULARY, "people_connector/connector.vocabulary", provenance!(), &VocabularyContribution {
         domains: &["people-connector"],
         verbs: &[],
-        capabilities: &[C::tenant(VIEW), C::tenant(MANAGE)],
+        capabilities: &[C::tenant(VIEW), C::tenant(MANAGE), C::tenant(crate::WEBHOOK_INGEST)],
         roles: &[],
-        system_principals: &[],
+        system_principals: &[SystemPrincipalDefinition {
+            name: crate::WEBHOOK_IDENTIFIER,
+            capabilities: &[crate::WEBHOOK_INGEST],
+        }],
     })
 }
 

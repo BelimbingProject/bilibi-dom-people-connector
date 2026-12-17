@@ -5,7 +5,7 @@ use bilibi_module_registry::{
     Catalog, Consumer, Contribution, Layer, Module, Provenance, Services,
 };
 use bilibi_people_connector_connector::*;
-use bilibi_ports::{Port, Ports, PORTS};
+use bilibi_ports::{Port, Ports, PORTS, RECORD_FACTS, TAX_CODES, WRITE_PORTS};
 use bilibi_tenancy::Authentication;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -84,7 +84,7 @@ pub async fn operations_walkthrough() -> Result<()> {
     deployment.push(&fixture);
     let consumers: Vec<&Consumer> = inventory::iter::<Consumer>
         .into_iter()
-        .filter(|c| [ADAPTERS, PORTS].contains(&c.id))
+        .filter(|c| [ADAPTERS, PORTS, WRITE_PORTS, RECORD_FACTS, TAX_CODES].contains(&c.id))
         .collect();
     let port = Contribution::new(
         PORTS,
@@ -122,7 +122,7 @@ pub async fn operations_walkthrough() -> Result<()> {
     )?;
     let absent_consumers: Vec<&Consumer> = inventory::iter::<Consumer>
         .into_iter()
-        .filter(|c| [ADAPTERS, PORTS].contains(&c.id))
+        .filter(|c| [ADAPTERS, PORTS, WRITE_PORTS, RECORD_FACTS, TAX_CODES].contains(&c.id))
         .collect();
     let absent_catalog = Catalog::build(&deployment, absent_consumers, vec![])?;
     let absent = Connector::from_catalog(
@@ -555,7 +555,7 @@ pub async fn operations_browser_setup() -> Result<()> {
         deployment.push(&fixture);
         let consumers: Vec<&Consumer> = inventory::iter::<Consumer>
             .into_iter()
-            .filter(|c| [ADAPTERS, PORTS].contains(&c.id))
+            .filter(|c| [ADAPTERS, PORTS, WRITE_PORTS, RECORD_FACTS, TAX_CODES].contains(&c.id))
             .collect();
         let port = Contribution::new(
             PORTS,

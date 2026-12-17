@@ -6,8 +6,10 @@ use crate::{
     Connector, ConnectorError, Result, Status, NATIVE_PROVIDER_ID,
 };
 use bilibi_audit::{record_action, Attribution};
-use bilibi_database::{Context, Db, Error, Principal};
-use bilibi_integration::webhooks::{Delivery, Refused, Verified, WebhookFuture, WebhookHandler};
+use bilibi_database::{Db, Error};
+use bilibi_integration::webhooks::{
+    Delivery, DeliveryError, Verified, WebhookFuture, WebhookHandler,
+};
 use bilibi_tenancy::Scope;
 use hmac::{Hmac, KeyInit, Mac};
 use jiff::Timestamp;
@@ -18,6 +20,9 @@ use tokio_postgres::GenericClient;
 
 pub const WEBHOOK_IDENTIFIER: &str = "people-native";
 pub const WEBHOOK_SERVICE: &str = "people_connector/connector.native-webhook";
+/// Standing capability of the receiving principal. The host seals that
+/// principal; this handler rechecks the key inside the receipt transaction.
+pub const WEBHOOK_INGEST: &str = "people-connector.webhook.ingest";
 const SECRET_OWNER: &str = "people_connector/connector.webhook";
 
 /// The connections page's policy and most recent first receipt. Never a secret.
@@ -154,18 +159,18 @@ impl Connector {
         connection: &Connection,
         fields: &Fields<'_>,
         body: &[u8],
-    ) -> std::result::Result<(), Refused> {
+    ) -> std::result::Result<(), DeliveryError> {
         if !connection.enabled || connection.provider_id != NATIVE_PROVIDER_ID {
-            return Err(Refused);
+            return Err(DeliveryError::Refused);
         }
         let policy = webhook_store::policy(client, connection)
             .await
-            .map_err(|_| Refused)?;
+            .map_err(from_connector)?;
         if !policy.enabled
             || Timestamp::now().as_second().abs_diff(fields.timestamp)
                 > policy.max_skew_seconds as u64
         {
-            return Err(Refused);
+            return Err(DeliveryError::Refused);
         }
         let secret = self
             .settings
@@ -173,14 +178,18 @@ impl Connector {
                 SECRET_OWNER,
                 connection.tenant_id,
                 connection.id,
-                policy.secret.as_ref().ok_or(Refused)?,
+                policy.secret.as_ref().ok_or(DeliveryError::Refused)?,
             )
-            .map_err(|_| Refused)?;
-        let secret = secret.as_str().filter(|s| valid_secret(s)).ok_or(Refused)?;
+            .map_err(|_| DeliveryError::Refused)?;
+        let secret = secret
+            .as_str()
+            .filter(|s| valid_secret(s))
+            .ok_or(DeliveryError::Refused)?;
         let signature = data_encoding::HEXLOWER
             .decode(fields.signature.as_bytes())
-            .map_err(|_| Refused)?;
-        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).map_err(|_| Refused)?;
+            .map_err(|_| DeliveryError::Refused)?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
+            .map_err(|_| DeliveryError::Refused)?;
         for line in [
             "people-native:v1",
             fields.tenant_text,
@@ -193,7 +202,8 @@ impl Connector {
             mac.update(b"\n");
         }
         mac.update(body);
-        mac.verify_slice(&signature).map_err(|_| Refused)
+        mac.verify_slice(&signature)
+            .map_err(|_| DeliveryError::Refused)
     }
 }
 
@@ -208,18 +218,28 @@ struct Claim {
 }
 
 impl WebhookHandler for Connector {
-    fn verify<'a>(&'a self, db: &'a Db, delivery: &'a Delivery<'a>) -> WebhookFuture<'a, Verified> {
+    fn verify<'a>(
+        &'a self,
+        db: &'a Db,
+        delivery: &'a Delivery<'a>,
+        tenant: i64,
+    ) -> WebhookFuture<'a, Verified> {
         Box::pin(async move {
             let fields = Fields::parse(delivery)?;
-            let client = db.get().await.map_err(|_| Refused)?;
+            // Before any credential or connection lookup, and before the host
+            // charges this tenant's verified budget.
+            if tenant != fields.tenant {
+                return Err(DeliveryError::Refused);
+            }
+            let client = db.get().await.map_err(|_| DeliveryError::Retryable)?;
             require_tenant(&**client, fields.tenant, false).await?;
             bilibi_company::require_writable_in(&**client, fields.tenant, fields.company, false)
                 .await
-                .map_err(|_| Refused)?;
+                .map_err(from_write)?;
             let connection = connections::find(&**client, fields.tenant, fields.company, false)
                 .await
-                .map_err(|_| Refused)?
-                .ok_or(Refused)?;
+                .map_err(from_connector)?
+                .ok_or(DeliveryError::Refused)?;
             self.verify_native(&**client, &connection, &fields, delivery.body)
                 .await?;
             Ok(Box::new(Claim {
@@ -233,70 +253,71 @@ impl WebhookHandler for Connector {
     fn handle<'a>(
         &'a self,
         db: &'a mut Db,
+        scope: &'a Scope,
         delivery: &'a Delivery<'a>,
         verified: Verified,
     ) -> WebhookFuture<'a, ()> {
         Box::pin(async move {
-            let claim = verified.downcast::<Claim>().map_err(|_| Refused)?;
+            let claim = verified
+                .downcast::<Claim>()
+                .map_err(|_| DeliveryError::Refused)?;
             let fields = Fields::parse(delivery)?;
-            if fields.tenant != claim.tenant || fields.company != claim.company {
-                return Err(Refused);
+            // The host seals `people-native` in the public site's tenant.
+            // The signature's tenant must be that tenant; a user scope cannot
+            // record a machine receipt.
+            if fields.tenant != claim.tenant
+                || fields.company != claim.company
+                || scope.tenant() != fields.tenant
+                || scope.principal() != Some(WEBHOOK_IDENTIFIER)
+            {
+                return Err(DeliveryError::Refused);
             }
-            let client = db.get_mut().await.map_err(|_| Refused)?;
-            let context = Context {
-                tenant: fields.tenant,
-                actor: Principal {
-                    kind: "guest".into(),
-                    id: "0".into(),
-                },
-                impersonator: None,
-                actor_role: None,
-                action: "people-connector.webhook.receipt".into(),
-                trace_id: uuid::Uuid::new_v4().to_string(),
-                agent_self_report: None,
-                client_identity: None,
-                agent_connection: None,
-                actor_tenant: None,
-                agent_permission: None,
-            };
+            let client = db.get_mut().await.map_err(|_| DeliveryError::Retryable)?;
             let mut tx = self
                 .mutations
-                .begin(client, context)
+                .begin(
+                    client,
+                    scope.mutation_context("people-connector.webhook.receipt"),
+                )
                 .await
-                .map_err(|_| Refused)?;
+                .map_err(from_db)?;
+            bilibi_authz::authorize_key(tx.sql(), scope, WEBHOOK_INGEST)
+                .await
+                .map_err(from_db)?;
             require_tenant(tx.sql(), fields.tenant, true).await?;
             bilibi_company::require_writable_in(tx.sql(), fields.tenant, fields.company, true)
                 .await
-                .map_err(|_| Refused)?;
+                .map_err(from_write)?;
             let connection = connections::find(tx.sql(), fields.tenant, fields.company, true)
                 .await
-                .map_err(|_| Refused)?
-                .ok_or(Refused)?;
+                .map_err(from_connector)?
+                .ok_or(DeliveryError::Refused)?;
             if connection.id != claim.connection {
-                return Err(Refused);
+                return Err(DeliveryError::Refused);
             }
             // Verify again only after obtaining the same locks as policy writes.
             // Rotation, disable, removal and stale timestamps all refuse here.
             self.verify_native(tx.sql(), &connection, &fields, delivery.body)
                 .await?;
-            let payload: Value = serde_json::from_slice(delivery.body).map_err(|_| Refused)?;
+            let payload: Value =
+                serde_json::from_slice(delivery.body).map_err(|_| DeliveryError::Refused)?;
             if payload != json!({"event":"directory.changed"}) {
-                return Err(Refused);
+                return Err(DeliveryError::Refused);
             }
             let nonce_hash = digest(fields.nonce.as_bytes());
             let delivery_hash = digest(fields.delivery.as_bytes());
             let body_hash = digest(delivery.body);
             if webhook_store::nonce_used(tx.sql(), &connection, &nonce_hash)
                 .await
-                .map_err(|_| Refused)?
+                .map_err(from_connector)?
             {
-                return Err(Refused);
+                return Err(DeliveryError::Refused);
             }
             let existing = webhook_store::delivery_body(tx.sql(), &connection, &delivery_hash)
                 .await
-                .map_err(|_| Refused)?;
+                .map_err(from_connector)?;
             if existing.as_ref().is_some_and(|hash| hash != &body_hash) {
-                return Err(Refused);
+                return Err(DeliveryError::Refused);
             }
             let first = existing.is_none();
             webhook_store::receive(
@@ -308,12 +329,37 @@ impl WebhookHandler for Connector {
                 first,
             )
             .await
-            .map_err(|_| Refused)?;
-            let who = Attribution::from_context(tx.context()).map_err(|_| Refused)?;
+            .map_err(from_connector)?;
+            let who = Attribution::from_context(tx.context()).map_err(from_db)?;
             record_action(tx.sql(),&who,None,"people-connector.webhook",json!({"result":"succeeded",
-                "outcome":if first {"received"} else {"duplicate"},"platform_company_id":fields.company}),false).await.map_err(|_| Refused)?;
-            tx.commit().await.map_err(|_| Refused)
+                "outcome":if first {"received"} else {"duplicate"},"platform_company_id":fields.company}),false).await.map_err(from_db)?;
+            tx.commit().await.map_err(from_db)
         })
+    }
+}
+
+fn from_db(error: Error) -> DeliveryError {
+    match error {
+        Error::Database(_)
+        | Error::Pool(_)
+        | Error::Busy
+        | Error::Internal
+        | Error::UnrecoveredTransaction(_) => DeliveryError::Retryable,
+        _ => DeliveryError::Refused,
+    }
+}
+
+fn from_connector(error: crate::ConnectorError) -> DeliveryError {
+    match error {
+        crate::ConnectorError::Failed(error) => from_db(error),
+        _ => DeliveryError::Refused,
+    }
+}
+
+fn from_write(error: bilibi_company::WriteError) -> DeliveryError {
+    match error {
+        bilibi_company::WriteError::Access(error) => from_db(error),
+        _ => DeliveryError::Refused,
     }
 }
 
@@ -324,7 +370,7 @@ async fn require_tenant(
     client: &(impl GenericClient + Sync),
     tenant: i64,
     lock: bool,
-) -> std::result::Result<(), Refused> {
+) -> std::result::Result<(), DeliveryError> {
     let query = if lock {
         "SELECT id FROM tenants WHERE id=$1 AND status='active' AND deleted_at IS NULL FOR SHARE"
     } else {
@@ -333,8 +379,8 @@ async fn require_tenant(
     client
         .query_opt(query, &[&tenant])
         .await
-        .map_err(|_| Refused)?
-        .ok_or(Refused)?;
+        .map_err(|_| DeliveryError::Retryable)?
+        .ok_or(DeliveryError::Refused)?;
     Ok(())
 }
 
@@ -350,21 +396,27 @@ struct Fields<'a> {
     signature: &'a str,
 }
 impl<'a> Fields<'a> {
-    fn parse(request: &'a Delivery<'_>) -> std::result::Result<Self, Refused> {
+    fn parse(request: &'a Delivery<'_>) -> std::result::Result<Self, DeliveryError> {
         if request.method != "POST" {
-            return Err(Refused);
+            return Err(DeliveryError::Refused);
         }
-        let tenant_text = request.header_str("x-people-tenant").ok_or(Refused)?;
-        let company_text = request.header_str("x-people-company").ok_or(Refused)?;
-        let timestamp_text = request.header_str("x-people-timestamp").ok_or(Refused)?;
+        let tenant_text = request
+            .header_str("x-people-tenant")
+            .ok_or(DeliveryError::Refused)?;
+        let company_text = request
+            .header_str("x-people-company")
+            .ok_or(DeliveryError::Refused)?;
+        let timestamp_text = request
+            .header_str("x-people-timestamp")
+            .ok_or(DeliveryError::Refused)?;
         let nonce = request
             .header_str("x-people-nonce")
             .filter(|v| valid_key(v))
-            .ok_or(Refused)?;
+            .ok_or(DeliveryError::Refused)?;
         let delivery = request
             .header_str("x-people-delivery")
             .filter(|v| valid_key(v))
-            .ok_or(Refused)?;
+            .ok_or(DeliveryError::Refused)?;
         let signature = request
             .header_str("x-people-signature")
             .filter(|v| {
@@ -372,7 +424,7 @@ impl<'a> Fields<'a> {
                     && v.bytes()
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             })
-            .ok_or(Refused)?;
+            .ok_or(DeliveryError::Refused)?;
         Ok(Self {
             tenant: positive_integer(tenant_text)?,
             company: positive_integer(company_text)?,
@@ -386,14 +438,14 @@ impl<'a> Fields<'a> {
         })
     }
 }
-fn positive_integer(text: &str) -> std::result::Result<i64, Refused> {
+fn positive_integer(text: &str) -> std::result::Result<i64, DeliveryError> {
     if !(1..=18).contains(&text.len())
         || text.starts_with('0')
         || !text.bytes().all(|b| b.is_ascii_digit())
     {
-        return Err(Refused);
+        return Err(DeliveryError::Refused);
     }
-    text.parse().map_err(|_| Refused)
+    text.parse().map_err(|_| DeliveryError::Refused)
 }
 fn valid_key(text: &str) -> bool {
     (1..=100).contains(&text.len())

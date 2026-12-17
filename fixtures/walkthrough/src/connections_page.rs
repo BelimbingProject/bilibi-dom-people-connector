@@ -124,12 +124,14 @@ async fn notice(db: &mut bilibi_database::Db, services: &Services, secret: &str)
         services.get::<WebhookService>(bilibi_people_connector_connector::WEBHOOK_SERVICE)?;
     let verified = handler
         .0
-        .verify(db, &delivery)
+        .verify(db, &delivery, 1)
         .await
         .map_err(|_| "notification verification refused")?;
+    let auth = services.get::<Authentication>("base/tenancy.authentication")?;
+    let scope = crate::webhook_proof::receiver_scope(db, &auth, 1).await?;
     handler
         .0
-        .handle(db, &delivery, verified)
+        .handle(db, &scope, &delivery, verified)
         .await
         .map_err(|_| "notification receipt refused")?;
     Ok(())
