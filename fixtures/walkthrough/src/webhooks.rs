@@ -1039,15 +1039,11 @@ pub async fn run(url: &str) -> Outcome {
     if let Ok(port) = std::env::var("WEBHOOK_PROOF_PORT") {
         let port = port.parse()?;
         let host = std::env::var("WEBHOOK_PROOF_HOST")?;
+        let mutations: Arc<bilibi_database::MutationBoundary> =
+            services.get("base/database.mutations")?;
         services
             .get::<bilibi_base::public::Public>(bilibi_base::public::SERVICE)?
-            .bind_hostname(
-                db,
-                &services.get::<bilibi_database::MutationBoundary>("base/database.mutations")?,
-                1,
-                &host,
-                true,
-            )
+            .bind_hostname(db, mutations.as_ref(), 1, &host, true)
             .await?
             .map_err(|_| std::io::Error::other("public hostname refused"))?;
         let request = Request::new(&secret);
