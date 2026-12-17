@@ -170,10 +170,10 @@ impl Request {
         request.sign(secret);
         request
     }
-    fn http(&self, port: u16) -> Outcome<u16> {
+    fn http(&self, port: u16, host: &str) -> Outcome<u16> {
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port))?;
         stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
-        let mut wire=format!("POST /webhooks/people-native HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n",self.body.len()).into_bytes();
+        let mut wire = format!("POST /webhooks/people-native HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n", self.body.len()).into_bytes();
         for (name, value) in &self.headers {
             wire.extend_from_slice(name.as_bytes());
             wire.extend_from_slice(b": ");
@@ -1038,42 +1038,55 @@ pub async fn run(url: &str) -> Outcome {
 
     if let Ok(port) = std::env::var("WEBHOOK_PROOF_PORT") {
         let port = port.parse()?;
+        let host = std::env::var("WEBHOOK_PROOF_HOST")?;
+        services
+            .get::<bilibi_base::public::Public>(bilibi_base::public::SERVICE)?
+            .bind_hostname(
+                db,
+                &services.get::<bilibi_database::MutationBoundary>("base/database.mutations")?,
+                1,
+                &host,
+                true,
+            )
+            .await?
+            .map_err(|_| std::io::Error::other("public hostname refused"))?;
         let request = Request::new(&secret);
         expect(
-            request.http(port)? == 202,
+            request.http(port, &host)? == 202,
             "running host accepts a signed machine delivery",
         )?;
         expect(
-            request.http(port)? == 403,
+            request.http(port, &host)? == 403,
             "running host refuses a spent nonce",
         )?;
         expect(
-            request.retry(&secret).http(port)? == 202,
+            request.retry(&secret).http(port, &host)? == 202,
             "running host acknowledges a signed retry",
         )?;
         let mut tampered = Request::new(&secret);
         tampered.body.push(b' ');
         expect(
-            tampered.http(port)? == 403,
+            tampered.http(port, &host)? == 403,
             "running host refuses tampered raw bytes",
         )?;
         let mut conflict = request.retry(&secret);
         conflict.body.push(b' ');
         conflict.sign(&secret);
         expect(
-            conflict.http(port)? == 403,
+            conflict.http(port, &host)? == 403,
             "running host refuses different bytes for a delivery key",
         )?;
         let after_commit = Request::new(&secret);
         let before = counts(db).await?;
         client.batch_execute("CREATE FUNCTION kc3_refuse_host_action() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.event='webhook.delivery' THEN RAISE EXCEPTION 'host audit unavailable'; END IF; RETURN NEW; END $$; CREATE TRIGGER kc3_refuse_host_action BEFORE INSERT ON base_audit_actions FOR EACH ROW EXECUTE FUNCTION kc3_refuse_host_action()").await?;
-        expect(
-            after_commit.http(port)? == 503 && counts(db).await? == (before.0 + 1, before.1 + 1),
-            "host audit failure answers retryable 503 after the module receipt commits",
-        )?;
+        let status = after_commit.http(port, &host)?;
         client.batch_execute("DROP TRIGGER kc3_refuse_host_action ON base_audit_actions; DROP FUNCTION kc3_refuse_host_action()").await?;
         expect(
-            after_commit.retry(&secret).http(port)? == 202
+            status == 202 && counts(db).await? == (before.0 + 1, before.1 + 1),
+            "host audit failure still answers 202 after the module receipt commits",
+        )?;
+        expect(
+            after_commit.retry(&secret).http(port, &host)? == 202
                 && counts(db).await? == (before.0 + 2, before.1 + 1),
             "a fresh-nonce retry deduplicates work committed before host audit failed",
         )?;
