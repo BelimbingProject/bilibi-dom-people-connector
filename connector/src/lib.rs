@@ -62,7 +62,9 @@ mod webhook_store;
 mod webhooks;
 pub use sync::POLICY_FIELDS;
 pub use sync_types::*;
-pub use webhooks::{WebhookSettingsUpdate, WebhookSummary, WEBHOOK_IDENTIFIER, WEBHOOK_SERVICE};
+pub use webhooks::{
+    WebhookSettingsUpdate, WebhookSummary, WEBHOOK_IDENTIFIER, WEBHOOK_INGEST, WEBHOOK_SERVICE,
+};
 
 pub mod adapters;
 pub mod contracts;

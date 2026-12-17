@@ -1,5 +1,6 @@
 //! Bilimbi Connector.Webhooks runtime scenarios, not a product adapter or unit tests.
 use bilibi_authz::grants::Grants;
+use bilibi_authz::{SystemAuthentication, SystemScope};
 use bilibi_base::integration::webhooks::{Delivery, WebhookService};
 use bilibi_database::{Db, Error};
 use bilibi_module_registry::{
@@ -136,10 +137,26 @@ impl Request {
             remote_ip: None,
         }
     }
-    async fn accepted(&self, db: &mut bilibi_database::Db, handler: &WebhookService) -> bool {
+    async fn accepted(
+        &self,
+        db: &mut bilibi_database::Db,
+        handler: &WebhookService,
+        auth: &Authentication,
+    ) -> bool {
         let delivery = self.delivery();
         match handler.0.verify(db, &delivery).await {
-            Ok(proof) => handler.0.handle(db, &delivery, proof).await.is_ok(),
+            Ok(proof) => {
+                let Some(tenant) = std::str::from_utf8(self.value("x-people-tenant"))
+                    .ok()
+                    .and_then(|text| text.parse().ok())
+                else {
+                    return false;
+                };
+                let Ok(scope) = receiver_scope(db, auth, tenant).await else {
+                    return false;
+                };
+                handler.0.handle(db, &scope, &delivery, proof).await.is_ok()
+            }
             Err(_) => false,
         }
     }
@@ -183,6 +200,15 @@ async fn counts(db: &Db) -> Outcome<(i64, i64)> {
     let client = db.get().await?;
     let row=client.query_one("SELECT (SELECT count(*) FROM people_connector_webhook_nonces),(SELECT count(*) FROM people_connector_webhook_deliveries)",&[]).await?;
     Ok((row.get(0), row.get(1)))
+}
+pub(crate) async fn receiver_scope(
+    db: &Db,
+    auth: &Authentication,
+    tenant: i64,
+) -> Outcome<bilibi_tenancy::Scope> {
+    let client = db.get().await?;
+    let system = SystemScope::rehydrate(&**client, tenant, Some(WEBHOOK_IDENTIFIER)).await?;
+    Ok(auth.for_system(&**client, &system).await?)
 }
 fn digest(bytes: &[u8]) -> String {
     data_encoding::HEXLOWER.encode(&Sha256::digest(bytes))
@@ -499,7 +525,7 @@ pub async fn run(url: &str) -> Outcome {
         )?;
         expect(
             !Request::new(&secret)
-                .accepted(db, &WebhookService(controlled.clone()))
+                .accepted(db, &WebhookService(controlled.clone()), &auth)
                 .await,
             "missing or wrong installation key refuses machine verification",
         )?;
@@ -536,7 +562,7 @@ pub async fn run(url: &str) -> Outcome {
 
     let request = Request::new(&secret);
     expect(
-        request.accepted(db, &handler).await,
+        request.accepted(db, &handler, &auth).await,
         "first signed directory notification is received",
     )?;
     expect(
@@ -544,25 +570,25 @@ pub async fn run(url: &str) -> Outcome {
         "first receipt atomically stores one nonce and delivery",
     )?;
     expect(
-        !request.accepted(db, &handler).await,
+        !request.accepted(db, &handler, &auth).await,
         "used nonce always refuses",
     )?;
     let retry = request.retry(&secret);
     expect(
-        retry.accepted(db, &handler).await && counts(db).await? == (2, 1),
+        retry.accepted(db, &handler, &auth).await && counts(db).await? == (2, 1),
         "new nonce and identical delivery bytes acknowledge a duplicate",
     )?;
     let mut conflict = request.retry(&secret);
     conflict.body = b"{ \"event\": \"directory.changed\" }".to_vec();
     conflict.sign(&secret);
     expect(
-        !conflict.accepted(db, &handler).await && counts(db).await? == (2, 1),
+        !conflict.accepted(db, &handler, &auth).await && counts(db).await? == (2, 1),
         "different raw whitespace for a delivery refuses without consuming its nonce",
     )?;
     conflict.body = BODY.to_vec();
     conflict.sign(&secret);
     expect(
-        conflict.accepted(db, &handler).await,
+        conflict.accepted(db, &handler, &auth).await,
         "the refused conflict's nonce is still usable with the original bytes",
     )?;
 
@@ -574,7 +600,7 @@ pub async fn run(url: &str) -> Outcome {
     );
     boundary_keys.sign(&secret);
     expect(
-        boundary_keys.accepted(db, &handler).await,
+        boundary_keys.accepted(db, &handler, &auth).await,
         "one-character and 100-character keys accept every permitted punctuation",
     )?;
     let baseline = counts(db).await?;
@@ -582,7 +608,7 @@ pub async fn run(url: &str) -> Outcome {
         let mut missing = Request::new(&secret);
         missing.headers.remove(index);
         expect(
-            !missing.accepted(db, &handler).await,
+            !missing.accepted(db, &handler, &auth).await,
             "each signing header is required",
         )?;
         let mut duplicate = Request::new(&secret);
@@ -590,7 +616,7 @@ pub async fn run(url: &str) -> Outcome {
         extra.0 = extra.0.to_uppercase();
         duplicate.headers.push(extra);
         expect(
-            !duplicate.accepted(db, &handler).await,
+            !duplicate.accepted(db, &handler, &auth).await,
             "each differently cased duplicate signing header refuses",
         )?;
     }
@@ -610,7 +636,7 @@ pub async fn run(url: &str) -> Outcome {
             invalid.set(name, value.as_bytes());
             invalid.sign(&secret);
             expect(
-                !invalid.accepted(db, &handler).await,
+                !invalid.accepted(db, &handler, &auth).await,
                 "numeric headers enforce positive ASCII decimals of at most 18 digits",
             )?;
         }
@@ -627,7 +653,7 @@ pub async fn run(url: &str) -> Outcome {
             invalid.set(name, value.as_bytes());
             invalid.sign(&secret);
             expect(
-                !invalid.accepted(db, &handler).await,
+                !invalid.accepted(db, &handler, &auth).await,
                 "nonce and delivery key shapes are enforced",
             )?;
         }
@@ -641,7 +667,7 @@ pub async fn run(url: &str) -> Outcome {
         stale.set("x-people-timestamp", timestamp.to_string().as_bytes());
         stale.sign(&secret);
         expect(
-            !stale.accepted(db, &handler).await,
+            !stale.accepted(db, &handler, &auth).await,
             "past, future and 18-digit out-of-window timestamps refuse",
         )?;
     }
@@ -655,24 +681,27 @@ pub async fn run(url: &str) -> Outcome {
         let mut invalid = Request::new(&secret);
         invalid.set("x-people-signature", signature.as_bytes());
         expect(
-            !invalid.accepted(db, &handler).await,
+            !invalid.accepted(db, &handler, &auth).await,
             "signature shape and full HMAC tag are enforced",
         )?;
     }
     let mut get = Request::new(&secret);
     get.method = "GET";
-    expect(!get.accepted(db, &handler).await, "non-POST method refuses")?;
+    expect(
+        !get.accepted(db, &handler, &auth).await,
+        "non-POST method refuses",
+    )?;
     let mut invalid_utf8 = Request::new(&secret);
     invalid_utf8.set("x-people-nonce", &[255]);
     invalid_utf8.sign(&secret);
     expect(
-        !invalid_utf8.accepted(db, &handler).await,
+        !invalid_utf8.accepted(db, &handler, &auth).await,
         "invalid UTF-8 header refuses",
     )?;
     let mut tampered = Request::new(&secret);
     tampered.body.push(b'\n');
     expect(
-        !tampered.accepted(db, &handler).await,
+        !tampered.accepted(db, &handler, &auth).await,
         "body bytes cannot be changed after signing",
     )?;
     for field in [
@@ -690,7 +719,7 @@ pub async fn run(url: &str) -> Outcome {
         };
         tampered.set(field, value.as_bytes());
         expect(
-            !tampered.accepted(db, &handler).await,
+            !tampered.accepted(db, &handler, &auth).await,
             "routing and attempt fields cannot be changed after signing",
         )?;
     }
@@ -710,7 +739,7 @@ pub async fn run(url: &str) -> Outcome {
             "signature verification happens before JSON decoding",
         )?;
         expect(
-            !invalid.accepted(db, &handler).await,
+            !invalid.accepted(db, &handler, &auth).await,
             "signed unsupported body refuses in handling",
         )?;
     }
@@ -744,7 +773,11 @@ pub async fn run(url: &str) -> Outcome {
         )
         .await?;
     expect(
-        handler.0.handle(db, &raw, proof).await.is_err(),
+        handler
+            .0
+            .handle(db, &receiver_scope(db, &auth, 1).await?, &raw, proof)
+            .await
+            .is_err(),
         "secret rotation between callbacks refuses the old signature",
     )?;
     let disabled = Request::new(&replacement);
@@ -766,7 +799,11 @@ pub async fn run(url: &str) -> Outcome {
         )
         .await?;
     expect(
-        handler.0.handle(db, &raw, proof).await.is_err(),
+        handler
+            .0
+            .handle(db, &receiver_scope(db, &auth, 1).await?, &raw, proof)
+            .await
+            .is_err(),
         "disabling intake between callbacks refuses handling",
     )?;
     connector
@@ -782,7 +819,7 @@ pub async fn run(url: &str) -> Outcome {
         )
         .await?;
     expect(
-        !request.accepted(db, &handler).await,
+        !request.accepted(db, &handler, &auth).await,
         "nonce history survives secret rotation",
     )?;
 
@@ -790,10 +827,12 @@ pub async fn run(url: &str) -> Outcome {
     let first = parallel.clone();
     let first_handler = WebhookService(handler.0.clone());
     let second_handler = WebhookService(handler.0.clone());
+    let auth_a = auth.clone();
+    let auth_b = auth.clone();
     let (a, b) = bilibi_walkthrough_fixture::race(
         &pool,
-        |mut work| async move { first.accepted(&mut work, &first_handler).await },
-        |mut work| async move { parallel.accepted(&mut work, &second_handler).await },
+        |mut work| async move { first.accepted(&mut work, &first_handler, &auth_a).await },
+        |mut work| async move { parallel.accepted(&mut work, &second_handler, &auth_b).await },
     )
     .await?;
     expect(
@@ -805,10 +844,12 @@ pub async fn run(url: &str) -> Outcome {
     let before = counts(db).await?;
     let first_handler = WebhookService(handler.0.clone());
     let second_handler = WebhookService(handler.0.clone());
+    let auth_a = auth.clone();
+    let auth_b = auth.clone();
     let (a, b) = bilibi_walkthrough_fixture::race(
         &pool,
-        |mut work| async move { parallel.accepted(&mut work, &first_handler).await },
-        |mut work| async move { retry.accepted(&mut work, &second_handler).await },
+        |mut work| async move { parallel.accepted(&mut work, &first_handler, &auth_a).await },
+        |mut work| async move { retry.accepted(&mut work, &second_handler, &auth_b).await },
     )
     .await?;
     expect(
@@ -821,12 +862,12 @@ pub async fn run(url: &str) -> Outcome {
     let before = counts(db).await?;
     client.batch_execute("CREATE FUNCTION kc3_refuse_action() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.event='people-connector.webhook' THEN RAISE EXCEPTION 'receipt audit unavailable'; END IF; RETURN NEW; END $$; CREATE TRIGGER kc3_refuse_action BEFORE INSERT ON base_audit_actions FOR EACH ROW EXECUTE FUNCTION kc3_refuse_action()").await?;
     expect(
-        !rollback.accepted(db, &handler).await && counts(db).await? == before,
+        !rollback.accepted(db, &handler, &auth).await && counts(db).await? == before,
         "audit failure rolls back the nonce and receipt",
     )?;
     client.batch_execute("DROP TRIGGER kc3_refuse_action ON base_audit_actions; DROP FUNCTION kc3_refuse_action()").await?;
     expect(
-        rollback.accepted(db, &handler).await,
+        rollback.accepted(db, &handler, &auth).await,
         "retry succeeds after audit recovers with no spent nonce",
     )?;
     let nonce_hash = digest(rollback.value("x-people-nonce"));
@@ -836,22 +877,23 @@ pub async fn run(url: &str) -> Outcome {
         "retry stores exactly one hashed nonce",
     )?;
 
-    let actions=client.query("SELECT actor_type,actor_id,payload FROM base_audit_actions WHERE tenant_id=1 AND event='people-connector.webhook'",&[]).await?;
+    let actions=client.query("SELECT actor_type,actor_id,system_principal,payload FROM base_audit_actions WHERE tenant_id=1 AND event='people-connector.webhook'",&[]).await?;
     expect(
         actions.iter().all(|r| {
-            r.get::<_, String>(0) == "guest"
+            r.get::<_, String>(0) == "system"
                 && r.get::<_, i64>(1) == 0
-                && r.get::<_, Value>(2)["platform_company_id"] == 1
+                && r.get::<_, Option<String>>(2).as_deref() == Some(WEBHOOK_IDENTIFIER)
+                && r.get::<_, Value>(3)["platform_company_id"] == 1
         }),
-        "receipt actions use the company and guest actor zero",
+        "receipt actions use the company and the people-native principal",
     )?;
     expect(
         actions
             .iter()
-            .any(|r| r.get::<_, Value>(2)["outcome"] == "duplicate")
+            .any(|r| r.get::<_, Value>(3)["outcome"] == "duplicate")
             && actions
                 .iter()
-                .any(|r| r.get::<_, Value>(2)["outcome"] == "received"),
+                .any(|r| r.get::<_, Value>(3)["outcome"] == "received"),
         "scoped audit distinguishes received and duplicate",
     )?;
     let leaked:bool=client.query_one("SELECT EXISTS(SELECT 1 FROM base_audit_mutations WHERE old_values::text LIKE '%' || $1 || '%' OR new_values::text LIKE '%' || $1 || '%') OR EXISTS(SELECT 1 FROM base_audit_actions WHERE payload::text LIKE '%' || $1 || '%')",&[&secret]).await?.get(0);
@@ -892,7 +934,7 @@ pub async fn run(url: &str) -> Outcome {
             )
             .await?;
         expect(
-            Request::new(&bounded).accepted(db, &handler).await,
+            Request::new(&bounded).accepted(db, &handler, &auth).await,
             "minimum and maximum secret/skew settings accept a signed notification",
         )?;
     }
@@ -962,7 +1004,7 @@ pub async fn run(url: &str) -> Outcome {
         .await?;
     connector.set_enabled(db, &manager, 1, true).await?;
     expect(
-        !Request::new(&secret).accepted(db, &handler).await,
+        !Request::new(&secret).accepted(db, &handler, &auth).await,
         "recreated connection requires a new configured policy",
     )?;
     connector
@@ -1010,8 +1052,8 @@ pub async fn run(url: &str) -> Outcome {
         let before = counts(db).await?;
         client.batch_execute("CREATE FUNCTION kc3_refuse_host_action() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.event='webhook.delivery' THEN RAISE EXCEPTION 'host audit unavailable'; END IF; RETURN NEW; END $$; CREATE TRIGGER kc3_refuse_host_action BEFORE INSERT ON base_audit_actions FOR EACH ROW EXECUTE FUNCTION kc3_refuse_host_action()").await?;
         expect(
-            after_commit.http(port)? == 403 && counts(db).await? == (before.0 + 1, before.1 + 1),
-            "host audit failure refuses HTTP after the module receipt commits",
+            after_commit.http(port)? == 503 && counts(db).await? == (before.0 + 1, before.1 + 1),
+            "host audit failure answers retryable 503 after the module receipt commits",
         )?;
         client.batch_execute("DROP TRIGGER kc3_refuse_host_action ON base_audit_actions; DROP FUNCTION kc3_refuse_host_action()").await?;
         expect(
