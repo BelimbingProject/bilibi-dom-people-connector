@@ -131,6 +131,11 @@ impl Request {
                 .as_bytes(),
         );
     }
+    fn signed_tenant(&self) -> Option<i64> {
+        std::str::from_utf8(self.value("x-people-tenant"))
+            .ok()
+            .and_then(|text| text.parse().ok())
+    }
     fn delivery(&self) -> Delivery<'_> {
         Delivery {
             method: self.method,
@@ -146,7 +151,11 @@ impl Request {
         auth: &Authentication,
     ) -> bool {
         let delivery = self.delivery();
-        match handler.0.verify(db, &delivery).await {
+        match handler
+            .0
+            .verify_tenant(db, &delivery, self.signed_tenant())
+            .await
+        {
             Ok(proof) => {
                 let Some(tenant) = std::str::from_utf8(self.value("x-people-tenant"))
                     .ok()
@@ -562,6 +571,21 @@ pub async fn run(url: &str) -> Outcome {
     }
     let port_calls = PORT_CALLS.load(Ordering::SeqCst);
 
+    let foreign = Request::new(&secret);
+    let raw = foreign.delivery();
+    let before = counts(db).await?;
+    expect(
+        handler
+            .0
+            .verify_tenant(db, &raw, foreign.signed_tenant().map(|id| id + 1))
+            .await
+            .is_err()
+            && handler.0.verify_tenant(db, &raw, None).await.is_err()
+            && handler.0.verify(db, &raw).await.is_err()
+            && counts(db).await? == before,
+        "a hostname tenant other than the signed tenant refuses before admission",
+    )?;
+
     let request = Request::new(&secret);
     expect(
         request.accepted(db, &handler, &auth).await,
@@ -737,7 +761,11 @@ pub async fn run(url: &str) -> Outcome {
         invalid.sign(&secret);
         let raw = invalid.delivery();
         expect(
-            handler.0.verify(db, &raw).await.is_ok(),
+            handler
+                .0
+                .verify_tenant(db, &raw, invalid.signed_tenant())
+                .await
+                .is_ok(),
             "signature verification happens before JSON decoding",
         )?;
         expect(
@@ -760,7 +788,7 @@ pub async fn run(url: &str) -> Outcome {
     let raw = rotation.delivery();
     let proof = handler
         .0
-        .verify(db, &raw)
+        .verify_tenant(db, &raw, rotation.signed_tenant())
         .await
         .map_err(|_| "verification failed")?;
     connector
@@ -786,7 +814,7 @@ pub async fn run(url: &str) -> Outcome {
     let raw = disabled.delivery();
     let proof = handler
         .0
-        .verify(db, &raw)
+        .verify_tenant(db, &raw, disabled.signed_tenant())
         .await
         .map_err(|_| "verification failed")?;
     connector

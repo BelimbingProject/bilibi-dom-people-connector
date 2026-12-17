@@ -124,7 +124,7 @@ async fn notice(db: &mut bilibi_database::Db, services: &Services, secret: &str)
         services.get::<WebhookService>(bilibi_people_connector_connector::WEBHOOK_SERVICE)?;
     let verified = handler
         .0
-        .verify(db, &delivery)
+        .verify_tenant(db, &delivery, Some(1))
         .await
         .map_err(|_| "notification verification refused")?;
     let auth = services.get::<Authentication>("base/tenancy.authentication")?;
