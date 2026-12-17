@@ -6,7 +6,7 @@ use bilibi_module_registry::{
 };
 use bilibi_people_connector_connector::*;
 use bilibi_ports::{
-    Port, PortClient, PortFuture, PortProvider, Ports, PORTS, RECORD_FACTS, WRITE_PORTS,
+    Port, PortClient, PortFuture, PortProvider, Ports, PORTS, RECORD_FACTS, TAX_CODES, WRITE_PORTS,
 };
 use bilibi_tenancy::{Authentication, Scope};
 use serde_json::{json, Value};
@@ -190,7 +190,7 @@ pub async fn backup_walkthrough() -> Result<()> {
     deployment.push(&fixture_workforce);
     let consumers: Vec<&Consumer> = inventory::iter::<Consumer>
         .into_iter()
-        .filter(|c| [ADAPTERS, PORTS, WRITE_PORTS, RECORD_FACTS].contains(&c.id))
+        .filter(|c| [ADAPTERS, PORTS, WRITE_PORTS, RECORD_FACTS, TAX_CODES].contains(&c.id))
         .collect();
     let catalog = Catalog::build(&deployment, consumers, vec![&PORT, &ADAPTER])?;
     let ports = Arc::new(Ports::from_catalog(&catalog, &deployment)?);
