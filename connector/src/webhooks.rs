@@ -24,6 +24,76 @@ pub const WEBHOOK_SERVICE: &str = "people_connector/connector.native-webhook";
 /// principal; this handler rechecks the key inside the receipt transaction.
 pub const WEBHOOK_INGEST: &str = "people-connector.webhook.ingest";
 const SECRET_OWNER: &str = "people_connector/connector.webhook";
+const WEBHOOK_EVENT: &str = "people-connector.webhook";
+
+/// Fixed snake_case cause codes recorded on `people-connector.webhook` refusal
+/// audit rows. Never carries headers, signatures, secrets or request bodies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RefusalReason {
+    InvalidMethod,
+    InvalidHeaders,
+    InvalidSignature,
+    InvalidVerification,
+    InvalidPrincipal,
+    TenantMismatch,
+    TenantInactive,
+    CompanyMismatch,
+    CompanyNotFound,
+    CompanyArchived,
+    CompanyNotWritable,
+    CapabilityDenied,
+    ConnectionMissing,
+    ConnectionChanged,
+    UnsupportedProvider,
+    ConnectionDisabled,
+    WebhookDisabled,
+    StaleTimestamp,
+    SecretMissing,
+    SecretUnavailable,
+    InvalidBody,
+    UnsupportedEvent,
+    ReplayedNonce,
+    BodyMismatch,
+    ReceiptRefused,
+}
+
+impl RefusalReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidMethod => "invalid_method",
+            Self::InvalidHeaders => "invalid_headers",
+            Self::InvalidSignature => "invalid_signature",
+            Self::InvalidVerification => "invalid_verification",
+            Self::InvalidPrincipal => "invalid_principal",
+            Self::TenantMismatch => "tenant_mismatch",
+            Self::TenantInactive => "tenant_inactive",
+            Self::CompanyMismatch => "company_mismatch",
+            Self::CompanyNotFound => "company_not_found",
+            Self::CompanyArchived => "company_archived",
+            Self::CompanyNotWritable => "company_not_writable",
+            Self::CapabilityDenied => "capability_denied",
+            Self::ConnectionMissing => "connection_missing",
+            Self::ConnectionChanged => "connection_changed",
+            Self::UnsupportedProvider => "unsupported_provider",
+            Self::ConnectionDisabled => "connection_disabled",
+            Self::WebhookDisabled => "webhook_disabled",
+            Self::StaleTimestamp => "stale_timestamp",
+            Self::SecretMissing => "secret_missing",
+            Self::SecretUnavailable => "secret_unavailable",
+            Self::InvalidBody => "invalid_body",
+            Self::UnsupportedEvent => "unsupported_event",
+            Self::ReplayedNonce => "replayed_nonce",
+            Self::BodyMismatch => "body_mismatch",
+            Self::ReceiptRefused => "receipt_refused",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CheckError {
+    Refused(RefusalReason),
+    Retryable,
+}
 
 /// The connections page's policy and most recent first receipt. Never a secret.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -159,37 +229,45 @@ impl Connector {
         connection: &Connection,
         fields: &Fields<'_>,
         body: &[u8],
-    ) -> std::result::Result<(), DeliveryError> {
-        if !connection.enabled || connection.provider_id != NATIVE_PROVIDER_ID {
-            return Err(DeliveryError::Refused);
+    ) -> std::result::Result<(), CheckError> {
+        if connection.provider_id != NATIVE_PROVIDER_ID {
+            return Err(CheckError::Refused(RefusalReason::UnsupportedProvider));
+        }
+        if !connection.enabled {
+            return Err(CheckError::Refused(RefusalReason::ConnectionDisabled));
         }
         let policy = webhook_store::policy(client, connection)
             .await
-            .map_err(from_connector)?;
-        if !policy.enabled
-            || Timestamp::now().as_second().abs_diff(fields.timestamp)
-                > policy.max_skew_seconds as u64
-        {
-            return Err(DeliveryError::Refused);
+            .map_err(|error| from_connector(error, RefusalReason::ConnectionMissing))?;
+        if !policy.enabled {
+            return Err(CheckError::Refused(RefusalReason::WebhookDisabled));
         }
+        if Timestamp::now().as_second().abs_diff(fields.timestamp) > policy.max_skew_seconds as u64
+        {
+            return Err(CheckError::Refused(RefusalReason::StaleTimestamp));
+        }
+        let ciphertext = policy
+            .secret
+            .as_ref()
+            .ok_or(CheckError::Refused(RefusalReason::SecretMissing))?;
         let secret = self
             .settings
             .open_owned(
                 SECRET_OWNER,
                 connection.tenant_id,
                 connection.id,
-                policy.secret.as_ref().ok_or(DeliveryError::Refused)?,
+                ciphertext,
             )
-            .map_err(|_| DeliveryError::Refused)?;
+            .map_err(|_| CheckError::Refused(RefusalReason::SecretUnavailable))?;
         let secret = secret
             .as_str()
             .filter(|s| valid_secret(s))
-            .ok_or(DeliveryError::Refused)?;
+            .ok_or(CheckError::Refused(RefusalReason::SecretUnavailable))?;
         let signature = data_encoding::HEXLOWER
             .decode(fields.signature.as_bytes())
-            .map_err(|_| DeliveryError::Refused)?;
+            .map_err(|_| CheckError::Refused(RefusalReason::InvalidSignature))?;
         let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
-            .map_err(|_| DeliveryError::Refused)?;
+            .map_err(|_| CheckError::Refused(RefusalReason::SecretUnavailable))?;
         for line in [
             "people-native:v1",
             fields.tenant_text,
@@ -203,7 +281,188 @@ impl Connector {
         }
         mac.update(body);
         mac.verify_slice(&signature)
-            .map_err(|_| DeliveryError::Refused)
+            .map_err(|_| CheckError::Refused(RefusalReason::InvalidSignature))
+    }
+
+    async fn verify_delivery(
+        &self,
+        db: &Db,
+        delivery: &Delivery<'_>,
+        tenant: i64,
+    ) -> std::result::Result<Claim, (CheckError, Option<i64>)> {
+        let fields =
+            Fields::parse(delivery).map_err(|reason| (CheckError::Refused(reason), None))?;
+        // Before any credential or connection lookup, and before the host
+        // charges this tenant's verified budget.
+        if tenant != fields.tenant {
+            return Err((CheckError::Refused(RefusalReason::TenantMismatch), None));
+        }
+        let client = db.get().await.map_err(|_| (CheckError::Retryable, None))?;
+        require_tenant(&**client, fields.tenant, false)
+            .await
+            .map_err(|error| (error, None))?;
+        let company =
+            bilibi_company::require_writable_in(&**client, fields.tenant, fields.company, false)
+                .await
+                .map_err(|error| {
+                    let company = matches!(error, bilibi_company::WriteError::Archived)
+                        .then_some(fields.company);
+                    (from_write(error), company)
+                })?;
+        let connection = connections::find(&**client, fields.tenant, company, false)
+            .await
+            .map_err(|error| {
+                (
+                    from_connector(error, RefusalReason::ConnectionMissing),
+                    Some(company),
+                )
+            })?
+            .ok_or((
+                CheckError::Refused(RefusalReason::ConnectionMissing),
+                Some(company),
+            ))?;
+        self.verify_native(&**client, &connection, &fields, delivery.body)
+            .await
+            .map_err(|error| (error, Some(company)))?;
+        Ok(Claim {
+            tenant: fields.tenant,
+            company,
+            connection: connection.id,
+        })
+    }
+
+    async fn handle_receipt(
+        &self,
+        db: &mut Db,
+        scope: &Scope,
+        claim: &Claim,
+        fields: &Fields<'_>,
+        body: &[u8],
+    ) -> std::result::Result<(), CheckError> {
+        let client = db.get_mut().await.map_err(|_| CheckError::Retryable)?;
+        let mut tx = self
+            .mutations
+            .begin(
+                client,
+                scope.mutation_context("people-connector.webhook.receipt"),
+            )
+            .await
+            .map_err(|error| from_db(error, RefusalReason::ReceiptRefused))?;
+        let outcome = self
+            .handle_receipt_tx(&mut tx, scope, claim, fields, body)
+            .await;
+        match outcome {
+            Ok(()) => tx
+                .commit()
+                .await
+                .map_err(|error| from_db(error, RefusalReason::ReceiptRefused)),
+            Err(error) => {
+                if tx.rollback().await.is_err() {
+                    db.discard();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn handle_receipt_tx(
+        &self,
+        tx: &mut bilibi_database::MutationTransaction<'_>,
+        scope: &Scope,
+        claim: &Claim,
+        fields: &Fields<'_>,
+        body: &[u8],
+    ) -> std::result::Result<(), CheckError> {
+        bilibi_authz::authorize_key(tx.sql(), scope, WEBHOOK_INGEST)
+            .await
+            .map_err(|error| from_db(error, RefusalReason::CapabilityDenied))?;
+        require_tenant(tx.sql(), fields.tenant, true).await?;
+        bilibi_company::require_writable_in(tx.sql(), fields.tenant, fields.company, true)
+            .await
+            .map_err(from_write)?;
+        let connection = connections::find(tx.sql(), fields.tenant, fields.company, true)
+            .await
+            .map_err(|error| from_connector(error, RefusalReason::ConnectionMissing))?
+            .ok_or(CheckError::Refused(RefusalReason::ConnectionMissing))?;
+        if connection.id != claim.connection {
+            return Err(CheckError::Refused(RefusalReason::ConnectionChanged));
+        }
+        // Verify again only after obtaining the same locks as policy writes.
+        // Rotation, disable, removal and stale timestamps all refuse here.
+        self.verify_native(tx.sql(), &connection, fields, body)
+            .await?;
+        let payload: Value = serde_json::from_slice(body)
+            .map_err(|_| CheckError::Refused(RefusalReason::InvalidBody))?;
+        if payload != json!({"event":"directory.changed"}) {
+            return Err(CheckError::Refused(RefusalReason::UnsupportedEvent));
+        }
+        let nonce_hash = digest(fields.nonce.as_bytes());
+        let delivery_hash = digest(fields.delivery.as_bytes());
+        let body_hash = digest(body);
+        if webhook_store::nonce_used(tx.sql(), &connection, &nonce_hash)
+            .await
+            .map_err(|error| from_connector(error, RefusalReason::ReceiptRefused))?
+        {
+            return Err(CheckError::Refused(RefusalReason::ReplayedNonce));
+        }
+        let existing = webhook_store::delivery_body(tx.sql(), &connection, &delivery_hash)
+            .await
+            .map_err(|error| from_connector(error, RefusalReason::ReceiptRefused))?;
+        if existing.as_ref().is_some_and(|hash| hash != &body_hash) {
+            return Err(CheckError::Refused(RefusalReason::BodyMismatch));
+        }
+        let first = existing.is_none();
+        webhook_store::receive(tx, &connection, nonce_hash, delivery_hash, body_hash, first)
+            .await
+            .map_err(|error| from_connector(error, RefusalReason::ReceiptRefused))?;
+        let who = Attribution::from_context(tx.context())
+            .map_err(|error| from_db(error, RefusalReason::ReceiptRefused))?;
+        record_action(
+            tx.sql(),
+            &who,
+            None,
+            WEBHOOK_EVENT,
+            json!({
+                "result": "succeeded",
+                "outcome": if first { "received" } else { "duplicate" },
+                "platform_company_id": fields.company,
+            }),
+            false,
+        )
+        .await
+        .map_err(|error| from_db(error, RefusalReason::ReceiptRefused))?;
+        Ok(())
+    }
+}
+
+/// Records a refused delivery on the caller's connection outside any rolled-back
+/// transaction, with only fixed reason codes and optional confirmed company ID.
+async fn record_refusal(
+    db: &Db,
+    who: &Attribution,
+    platform_company_id: Option<i64>,
+    reason: RefusalReason,
+) {
+    let mut payload = json!({
+        "result": "refused",
+        "reason": reason.as_str(),
+    });
+    if let Some(company) = platform_company_id {
+        payload["platform_company_id"] = json!(company);
+    }
+    let written = async {
+        let client = db.get().await.map_err(|error| error.to_string())?;
+        record_action(&**client, who, None, WEBHOOK_EVENT, payload, false)
+            .await
+            .map_err(|error| error.to_string())
+    }
+    .await;
+    if let Err(error) = written {
+        bilibi_module_registry::server_log!(
+            Warning,
+            "warning: a {WEBHOOK_EVENT} refusal ({}) was not recorded: {error}",
+            reason.as_str()
+        );
     }
 }
 
@@ -225,28 +484,17 @@ impl WebhookHandler for Connector {
         tenant: i64,
     ) -> WebhookFuture<'a, Verified> {
         Box::pin(async move {
-            let fields = Fields::parse(delivery)?;
-            // Before any credential or connection lookup, and before the host
-            // charges this tenant's verified budget.
-            if tenant != fields.tenant {
-                return Err(DeliveryError::Refused);
+            match self.verify_delivery(db, delivery, tenant).await {
+                Ok(claim) => Ok(Box::new(claim) as Verified),
+                Err((CheckError::Retryable, _)) => Err(DeliveryError::Retryable),
+                Err((CheckError::Refused(reason), company)) => {
+                    if let Ok(mut who) = Attribution::system(Some(WEBHOOK_IDENTIFIER)) {
+                        who.tenant = Some(tenant);
+                        record_refusal(db, &who, company, reason).await;
+                    }
+                    Err(DeliveryError::Refused)
+                }
             }
-            let client = db.get().await.map_err(|_| DeliveryError::Retryable)?;
-            require_tenant(&**client, fields.tenant, false).await?;
-            bilibi_company::require_writable_in(&**client, fields.tenant, fields.company, false)
-                .await
-                .map_err(from_write)?;
-            let connection = connections::find(&**client, fields.tenant, fields.company, false)
-                .await
-                .map_err(from_connector)?
-                .ok_or(DeliveryError::Refused)?;
-            self.verify_native(&**client, &connection, &fields, delivery.body)
-                .await?;
-            Ok(Box::new(Claim {
-                tenant: fields.tenant,
-                company: fields.company,
-                connection: connection.id,
-            }) as Verified)
         })
     }
 
@@ -258,108 +506,82 @@ impl WebhookHandler for Connector {
         verified: Verified,
     ) -> WebhookFuture<'a, ()> {
         Box::pin(async move {
-            let claim = verified
-                .downcast::<Claim>()
-                .map_err(|_| DeliveryError::Refused)?;
-            let fields = Fields::parse(delivery)?;
+            let who = Attribution::from_scope(scope);
+            let claim = match verified.downcast::<Claim>() {
+                Ok(claim) => claim,
+                Err(_) => {
+                    record_refusal(db, &who, None, RefusalReason::InvalidVerification).await;
+                    return Err(DeliveryError::Refused);
+                }
+            };
+            let verified_company = (scope.tenant() == claim.tenant).then_some(claim.company);
+            let fields = match Fields::parse(delivery) {
+                Ok(fields) => fields,
+                Err(reason) => {
+                    record_refusal(db, &who, verified_company, reason).await;
+                    return Err(DeliveryError::Refused);
+                }
+            };
             // The host seals `people-native` in the public site's tenant.
             // The signature's tenant must be that tenant; a user scope cannot
             // record a machine receipt.
-            if fields.tenant != claim.tenant
-                || fields.company != claim.company
-                || scope.tenant() != fields.tenant
-                || scope.principal() != Some(WEBHOOK_IDENTIFIER)
+            if scope.principal() != Some(WEBHOOK_IDENTIFIER) {
+                record_refusal(db, &who, verified_company, RefusalReason::InvalidPrincipal).await;
+                return Err(DeliveryError::Refused);
+            }
+            if fields.tenant != claim.tenant || scope.tenant() != fields.tenant {
+                record_refusal(db, &who, verified_company, RefusalReason::TenantMismatch).await;
+                return Err(DeliveryError::Refused);
+            }
+            if fields.company != claim.company {
+                record_refusal(db, &who, verified_company, RefusalReason::CompanyMismatch).await;
+                return Err(DeliveryError::Refused);
+            }
+            let company = fields.company;
+            match self
+                .handle_receipt(db, scope, &claim, &fields, delivery.body)
+                .await
             {
-                return Err(DeliveryError::Refused);
+                Ok(()) => Ok(()),
+                Err(CheckError::Retryable) => Err(DeliveryError::Retryable),
+                Err(CheckError::Refused(reason)) => {
+                    record_refusal(db, &who, Some(company), reason).await;
+                    Err(DeliveryError::Refused)
+                }
             }
-            let client = db.get_mut().await.map_err(|_| DeliveryError::Retryable)?;
-            let mut tx = self
-                .mutations
-                .begin(
-                    client,
-                    scope.mutation_context("people-connector.webhook.receipt"),
-                )
-                .await
-                .map_err(from_db)?;
-            bilibi_authz::authorize_key(tx.sql(), scope, WEBHOOK_INGEST)
-                .await
-                .map_err(from_db)?;
-            require_tenant(tx.sql(), fields.tenant, true).await?;
-            bilibi_company::require_writable_in(tx.sql(), fields.tenant, fields.company, true)
-                .await
-                .map_err(from_write)?;
-            let connection = connections::find(tx.sql(), fields.tenant, fields.company, true)
-                .await
-                .map_err(from_connector)?
-                .ok_or(DeliveryError::Refused)?;
-            if connection.id != claim.connection {
-                return Err(DeliveryError::Refused);
-            }
-            // Verify again only after obtaining the same locks as policy writes.
-            // Rotation, disable, removal and stale timestamps all refuse here.
-            self.verify_native(tx.sql(), &connection, &fields, delivery.body)
-                .await?;
-            let payload: Value =
-                serde_json::from_slice(delivery.body).map_err(|_| DeliveryError::Refused)?;
-            if payload != json!({"event":"directory.changed"}) {
-                return Err(DeliveryError::Refused);
-            }
-            let nonce_hash = digest(fields.nonce.as_bytes());
-            let delivery_hash = digest(fields.delivery.as_bytes());
-            let body_hash = digest(delivery.body);
-            if webhook_store::nonce_used(tx.sql(), &connection, &nonce_hash)
-                .await
-                .map_err(from_connector)?
-            {
-                return Err(DeliveryError::Refused);
-            }
-            let existing = webhook_store::delivery_body(tx.sql(), &connection, &delivery_hash)
-                .await
-                .map_err(from_connector)?;
-            if existing.as_ref().is_some_and(|hash| hash != &body_hash) {
-                return Err(DeliveryError::Refused);
-            }
-            let first = existing.is_none();
-            webhook_store::receive(
-                &mut tx,
-                &connection,
-                nonce_hash,
-                delivery_hash,
-                body_hash,
-                first,
-            )
-            .await
-            .map_err(from_connector)?;
-            let who = Attribution::from_context(tx.context()).map_err(from_db)?;
-            record_action(tx.sql(),&who,None,"people-connector.webhook",json!({"result":"succeeded",
-                "outcome":if first {"received"} else {"duplicate"},"platform_company_id":fields.company}),false).await.map_err(from_db)?;
-            tx.commit().await.map_err(from_db)
         })
     }
 }
 
-fn from_db(error: Error) -> DeliveryError {
+fn from_db(error: Error, fallback: RefusalReason) -> CheckError {
     match error {
         Error::Database(_)
         | Error::Pool(_)
         | Error::Busy
         | Error::Internal
-        | Error::UnrecoveredTransaction(_) => DeliveryError::Retryable,
-        _ => DeliveryError::Refused,
+        | Error::UnrecoveredTransaction(_) => CheckError::Retryable,
+        _ => CheckError::Refused(fallback),
     }
 }
 
-fn from_connector(error: crate::ConnectorError) -> DeliveryError {
+fn from_connector(error: crate::ConnectorError, fallback: RefusalReason) -> CheckError {
     match error {
-        crate::ConnectorError::Failed(error) => from_db(error),
-        _ => DeliveryError::Refused,
+        crate::ConnectorError::Failed(error) => from_db(error, fallback),
+        crate::ConnectorError::Disconnected => {
+            CheckError::Refused(RefusalReason::ConnectionMissing)
+        }
+        _ => CheckError::Refused(fallback),
     }
 }
 
-fn from_write(error: bilibi_company::WriteError) -> DeliveryError {
+fn from_write(error: bilibi_company::WriteError) -> CheckError {
     match error {
-        bilibi_company::WriteError::Access(error) => from_db(error),
-        _ => DeliveryError::Refused,
+        bilibi_company::WriteError::NotFound => CheckError::Refused(RefusalReason::CompanyNotFound),
+        bilibi_company::WriteError::Archived => CheckError::Refused(RefusalReason::CompanyArchived),
+        bilibi_company::WriteError::Access(error) => {
+            from_db(error, RefusalReason::CompanyNotWritable)
+        }
+        _ => CheckError::Refused(RefusalReason::CompanyNotWritable),
     }
 }
 
@@ -370,7 +592,7 @@ async fn require_tenant(
     client: &(impl GenericClient + Sync),
     tenant: i64,
     lock: bool,
-) -> std::result::Result<(), DeliveryError> {
+) -> std::result::Result<(), CheckError> {
     let query = if lock {
         "SELECT id FROM tenants WHERE id=$1 AND status='active' AND deleted_at IS NULL FOR SHARE"
     } else {
@@ -379,8 +601,8 @@ async fn require_tenant(
     client
         .query_opt(query, &[&tenant])
         .await
-        .map_err(|_| DeliveryError::Retryable)?
-        .ok_or(DeliveryError::Refused)?;
+        .map_err(|_| CheckError::Retryable)?
+        .ok_or(CheckError::Refused(RefusalReason::TenantInactive))?;
     Ok(())
 }
 
@@ -396,35 +618,37 @@ struct Fields<'a> {
     signature: &'a str,
 }
 impl<'a> Fields<'a> {
-    fn parse(request: &'a Delivery<'_>) -> std::result::Result<Self, DeliveryError> {
+    fn parse(request: &'a Delivery<'_>) -> std::result::Result<Self, RefusalReason> {
         if request.method != "POST" {
-            return Err(DeliveryError::Refused);
+            return Err(RefusalReason::InvalidMethod);
         }
         let tenant_text = request
             .header_str("x-people-tenant")
-            .ok_or(DeliveryError::Refused)?;
+            .ok_or(RefusalReason::InvalidHeaders)?;
         let company_text = request
             .header_str("x-people-company")
-            .ok_or(DeliveryError::Refused)?;
+            .ok_or(RefusalReason::InvalidHeaders)?;
         let timestamp_text = request
             .header_str("x-people-timestamp")
-            .ok_or(DeliveryError::Refused)?;
+            .ok_or(RefusalReason::InvalidHeaders)?;
         let nonce = request
             .header_str("x-people-nonce")
             .filter(|v| valid_key(v))
-            .ok_or(DeliveryError::Refused)?;
+            .ok_or(RefusalReason::InvalidHeaders)?;
         let delivery = request
             .header_str("x-people-delivery")
             .filter(|v| valid_key(v))
-            .ok_or(DeliveryError::Refused)?;
+            .ok_or(RefusalReason::InvalidHeaders)?;
         let signature = request
             .header_str("x-people-signature")
-            .filter(|v| {
-                v.len() == 64
-                    && v.bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
-            .ok_or(DeliveryError::Refused)?;
+            .ok_or(RefusalReason::InvalidHeaders)?;
+        if signature.len() != 64
+            || !signature
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(RefusalReason::InvalidSignature);
+        }
         Ok(Self {
             tenant: positive_integer(tenant_text)?,
             company: positive_integer(company_text)?,
@@ -438,14 +662,14 @@ impl<'a> Fields<'a> {
         })
     }
 }
-fn positive_integer(text: &str) -> std::result::Result<i64, DeliveryError> {
+fn positive_integer(text: &str) -> std::result::Result<i64, RefusalReason> {
     if !(1..=18).contains(&text.len())
         || text.starts_with('0')
         || !text.bytes().all(|b| b.is_ascii_digit())
     {
-        return Err(DeliveryError::Refused);
+        return Err(RefusalReason::InvalidHeaders);
     }
-    text.parse().map_err(|_| DeliveryError::Refused)
+    text.parse().map_err(|_| RefusalReason::InvalidHeaders)
 }
 fn valid_key(text: &str) -> bool {
     (1..=100).contains(&text.len())

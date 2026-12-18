@@ -204,6 +204,45 @@ async fn counts(db: &Db) -> Outcome<(i64, i64)> {
     let row=client.query_one("SELECT (SELECT count(*) FROM people_connector_webhook_nonces),(SELECT count(*) FROM people_connector_webhook_deliveries)",&[]).await?;
     Ok((row.get(0), row.get(1)))
 }
+async fn latest_webhook_action(
+    client: &tokio_postgres::Client,
+    tenant: i64,
+) -> Outcome<(String, i64, Option<String>, Value)> {
+    let row = client
+        .query_one(
+            "SELECT actor_type,actor_id,system_principal,payload FROM base_audit_actions WHERE tenant_id=$1 AND event='people-connector.webhook' ORDER BY id DESC LIMIT 1",
+            &[&tenant],
+        )
+        .await?;
+    Ok((row.get(0), row.get(1), row.get(2), row.get(3)))
+}
+async fn expect_refusal_reason(
+    client: &tokio_postgres::Client,
+    tenant: i64,
+    reason: &str,
+    company: Option<i64>,
+    label: &str,
+) -> Outcome {
+    let (actor_type, actor_id, principal, payload) = latest_webhook_action(client, tenant).await?;
+    let expected = match company {
+        Some(company) => json!({
+            "result": "refused",
+            "reason": reason,
+            "platform_company_id": company,
+        }),
+        None => json!({
+            "result": "refused",
+            "reason": reason,
+        }),
+    };
+    expect(
+        actor_type == "system"
+            && actor_id == 0
+            && principal.as_deref() == Some(WEBHOOK_IDENTIFIER)
+            && payload == expected,
+        label,
+    )
+}
 pub(crate) async fn receiver_scope(
     db: &Db,
     auth: &Authentication,
@@ -532,6 +571,14 @@ pub async fn run(url: &str) -> Outcome {
                 .await,
             "missing or wrong installation key refuses machine verification",
         )?;
+        expect_refusal_reason(
+            &client,
+            1,
+            "secret_unavailable",
+            Some(1),
+            "missing or wrong installation key records secret_unavailable refusal",
+        )
+        .await?;
         let cleared = controlled
             .put_webhook_settings(
                 db,
@@ -571,6 +618,30 @@ pub async fn run(url: &str) -> Outcome {
         handler.0.verify(db, &raw, signed + 1).await.is_err() && counts(db).await? == before,
         "a hostname tenant other than the signed tenant refuses before admission",
     )?;
+    expect_refusal_reason(
+        &client,
+        signed + 1,
+        "tenant_mismatch",
+        None,
+        "mismatched hostname tenant records tenant_mismatch under the hostname tenant without company header",
+    )
+    .await?;
+
+    let mut missing_company = Request::new(&secret);
+    missing_company.set("x-people-company", b"99999");
+    missing_company.sign(&secret);
+    expect(
+        !missing_company.accepted(db, &handler, &auth).await,
+        "unknown company refuses machine verification",
+    )?;
+    expect_refusal_reason(
+        &client,
+        1,
+        "company_not_found",
+        None,
+        "unknown company records company_not_found without echoing untrusted company header",
+    )
+    .await?;
 
     let request = Request::new(&secret);
     expect(
@@ -585,6 +656,14 @@ pub async fn run(url: &str) -> Outcome {
         !request.accepted(db, &handler, &auth).await,
         "used nonce always refuses",
     )?;
+    expect_refusal_reason(
+        &client,
+        1,
+        "replayed_nonce",
+        Some(1),
+        "replayed nonce persists replayed_nonce refusal outside rolled-back transaction",
+    )
+    .await?;
     let retry = request.retry(&secret);
     expect(
         retry.accepted(db, &handler, &auth).await && counts(db).await? == (2, 1),
@@ -597,6 +676,14 @@ pub async fn run(url: &str) -> Outcome {
         !conflict.accepted(db, &handler, &auth).await && counts(db).await? == (2, 1),
         "different raw whitespace for a delivery refuses without consuming its nonce",
     )?;
+    expect_refusal_reason(
+        &client,
+        1,
+        "body_mismatch",
+        Some(1),
+        "conflicting delivery bytes persist body_mismatch refusal outside rolled-back transaction",
+    )
+    .await?;
     conflict.body = BODY.to_vec();
     conflict.sign(&secret);
     expect(
@@ -682,6 +769,14 @@ pub async fn run(url: &str) -> Outcome {
             !stale.accepted(db, &handler, &auth).await,
             "past, future and 18-digit out-of-window timestamps refuse",
         )?;
+        expect_refusal_reason(
+            &client,
+            1,
+            "stale_timestamp",
+            Some(1),
+            "out-of-window timestamp records stale_timestamp refusal",
+        )
+        .await?;
     }
     for signature in [
         "a".repeat(63),
@@ -696,6 +791,15 @@ pub async fn run(url: &str) -> Outcome {
             !invalid.accepted(db, &handler, &auth).await,
             "signature shape and full HMAC tag are enforced",
         )?;
+        let expected_company = (signature == "0".repeat(64)).then_some(1);
+        expect_refusal_reason(
+            &client,
+            1,
+            "invalid_signature",
+            expected_company,
+            "bad signature records invalid_signature refusal",
+        )
+        .await?;
     }
     let mut get = Request::new(&secret);
     get.method = "GET";
@@ -703,6 +807,14 @@ pub async fn run(url: &str) -> Outcome {
         !get.accepted(db, &handler, &auth).await,
         "non-POST method refuses",
     )?;
+    expect_refusal_reason(
+        &client,
+        1,
+        "invalid_method",
+        None,
+        "non-POST method records invalid_method refusal",
+    )
+    .await?;
     let mut invalid_utf8 = Request::new(&secret);
     invalid_utf8.set("x-people-nonce", &[255]);
     invalid_utf8.sign(&secret);
@@ -710,6 +822,14 @@ pub async fn run(url: &str) -> Outcome {
         !invalid_utf8.accepted(db, &handler, &auth).await,
         "invalid UTF-8 header refuses",
     )?;
+    expect_refusal_reason(
+        &client,
+        1,
+        "invalid_headers",
+        None,
+        "invalid UTF-8 header records invalid_headers refusal",
+    )
+    .await?;
     let mut tampered = Request::new(&secret);
     tampered.body.push(b'\n');
     expect(
@@ -735,12 +855,15 @@ pub async fn run(url: &str) -> Outcome {
             "routing and attempt fields cannot be changed after signing",
         )?;
     }
-    for body in [
-        b"not json".as_slice(),
-        b"[]",
-        b"{}",
-        br#"{"event":"other"}"#,
-        br#"{"event":"directory.changed","extra":true}"#,
+    for (body, expected_reason) in [
+        (b"not json".as_slice(), "invalid_body"),
+        (b"[]", "unsupported_event"),
+        (b"{}", "unsupported_event"),
+        (br#"{"event":"other"}"#, "unsupported_event"),
+        (
+            br#"{"event":"directory.changed","extra":true}"#,
+            "unsupported_event",
+        ),
     ] {
         let mut invalid = Request::new(&secret);
         invalid.body = body.to_vec();
@@ -758,6 +881,14 @@ pub async fn run(url: &str) -> Outcome {
             !invalid.accepted(db, &handler, &auth).await,
             "signed unsupported body refuses in handling",
         )?;
+        expect_refusal_reason(
+            &client,
+            1,
+            expected_reason,
+            Some(1),
+            "signed invalid or unsupported body persists exact refusal reason",
+        )
+        .await?;
     }
     expect(
         counts(db).await? == baseline,
@@ -796,6 +927,14 @@ pub async fn run(url: &str) -> Outcome {
             .is_err(),
         "secret rotation between callbacks refuses the old signature",
     )?;
+    expect_refusal_reason(
+        &client,
+        1,
+        "invalid_signature",
+        Some(1),
+        "secret rotation between callbacks persists invalid_signature refusal",
+    )
+    .await?;
     let disabled = Request::new(&replacement);
     let raw = disabled.delivery();
     let proof = handler
@@ -822,6 +961,14 @@ pub async fn run(url: &str) -> Outcome {
             .is_err(),
         "disabling intake between callbacks refuses handling",
     )?;
+    expect_refusal_reason(
+        &client,
+        1,
+        "webhook_disabled",
+        Some(1),
+        "disabling intake between callbacks persists webhook_disabled refusal",
+    )
+    .await?;
     connector
         .put_webhook_settings(
             db,
@@ -894,23 +1041,63 @@ pub async fn run(url: &str) -> Outcome {
     )?;
 
     let actions=client.query("SELECT actor_type,actor_id,system_principal,payload FROM base_audit_actions WHERE tenant_id=1 AND event='people-connector.webhook'",&[]).await?;
+    let succeeded: Vec<_> = actions
+        .iter()
+        .filter(|r| r.get::<_, Value>(3)["result"] == "succeeded")
+        .collect();
+    let refused: Vec<_> = actions
+        .iter()
+        .filter(|r| r.get::<_, Value>(3)["result"] == "refused")
+        .collect();
     expect(
-        actions.iter().all(|r| {
-            r.get::<_, String>(0) == "system"
-                && r.get::<_, i64>(1) == 0
-                && r.get::<_, Option<String>>(2).as_deref() == Some(WEBHOOK_IDENTIFIER)
-                && r.get::<_, Value>(3)["platform_company_id"] == 1
-        }),
+        !succeeded.is_empty()
+            && succeeded.iter().all(|r| {
+                r.get::<_, String>(0) == "system"
+                    && r.get::<_, i64>(1) == 0
+                    && r.get::<_, Option<String>>(2).as_deref() == Some(WEBHOOK_IDENTIFIER)
+                    && r.get::<_, Value>(3)["platform_company_id"] == 1
+            }),
         "receipt actions use the company and the people-native principal",
     )?;
     expect(
-        actions
+        !refused.is_empty()
+            && refused.iter().all(|r| {
+                let payload = r.get::<_, Value>(3);
+                let allowed_keys = payload.as_object().is_some_and(|map| {
+                    map.keys()
+                        .all(|k| matches!(k.as_str(), "result" | "reason" | "platform_company_id"))
+                });
+                r.get::<_, String>(0) == "system"
+                    && r.get::<_, i64>(1) == 0
+                    && r.get::<_, Option<String>>(2).as_deref() == Some(WEBHOOK_IDENTIFIER)
+                    && allowed_keys
+                    && payload["reason"].as_str().is_some_and(|s| !s.is_empty())
+            }),
+        "refused webhook actions record only fixed cause codes and confirmed company IDs",
+    )?;
+    expect(
+        succeeded
             .iter()
             .any(|r| r.get::<_, Value>(3)["outcome"] == "duplicate")
-            && actions
+            && succeeded
                 .iter()
                 .any(|r| r.get::<_, Value>(3)["outcome"] == "received"),
         "scoped audit distinguishes received and duplicate",
+    )?;
+    let leaked_headers: bool = client
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM base_audit_actions WHERE event='people-connector.webhook' AND (payload::text LIKE '%' || $1 || '%' OR payload::text LIKE '%' || $2 || '%' OR payload::text LIKE '%' || $3 || '%' OR payload::text LIKE '%directory.changed%' OR payload::text LIKE '%not json%'))",
+            &[
+                &std::str::from_utf8(request.value("x-people-nonce"))?,
+                &std::str::from_utf8(request.value("x-people-delivery"))?,
+                &std::str::from_utf8(request.value("x-people-signature"))?,
+            ],
+        )
+        .await?
+        .get(0);
+    expect(
+        !leaked_headers,
+        "webhook audit rows contain no nonce, delivery key, signature or request body",
     )?;
     let leaked:bool=client.query_one("SELECT EXISTS(SELECT 1 FROM base_audit_mutations WHERE old_values::text LIKE '%' || $1 || '%' OR new_values::text LIKE '%' || $1 || '%') OR EXISTS(SELECT 1 FROM base_audit_actions WHERE payload::text LIKE '%' || $1 || '%')",&[&secret]).await?.get(0);
     expect(!leaked, "audit contains no signing secret")?;
@@ -971,6 +1158,18 @@ pub async fn run(url: &str) -> Outcome {
     connector
         .configure_connection(db, &manager, 1, "fixture.other")
         .await?;
+    expect(
+        !Request::new(&secret).accepted(db, &handler, &auth).await,
+        "foreign provider refuses native webhook delivery",
+    )?;
+    expect_refusal_reason(
+        &client,
+        1,
+        "unsupported_provider",
+        Some(1),
+        "foreign provider records unsupported_provider refusal",
+    )
+    .await?;
     let summary = connector.webhook_summary(db, &manager, 1).await?;
     expect(
         !summary.enabled && !summary.secret_stored && summary.max_skew_seconds == 300,
@@ -1010,11 +1209,35 @@ pub async fn run(url: &str) -> Outcome {
         !summary.enabled && !summary.secret_stored,
         "mapping change clears signing policy",
     )?;
+    expect(
+        !Request::new(&secret).accepted(db, &handler, &auth).await,
+        "disabled connection refuses webhook delivery",
+    )?;
+    expect_refusal_reason(
+        &client,
+        1,
+        "connection_disabled",
+        Some(1),
+        "disabled connection records connection_disabled refusal",
+    )
+    .await?;
     connector.remove_connection(db, &manager, 1).await?;
     expect(
         counts(db).await? == (0, 0),
         "removing a connection captures and clears all replay history",
     )?;
+    expect(
+        !Request::new(&secret).accepted(db, &handler, &auth).await,
+        "removed connection refuses webhook delivery",
+    )?;
+    expect_refusal_reason(
+        &client,
+        1,
+        "connection_missing",
+        Some(1),
+        "removed connection records connection_missing refusal",
+    )
+    .await?;
     connector
         .configure_connection(db, &manager, 1, NATIVE_PROVIDER_ID)
         .await?;
@@ -1023,6 +1246,14 @@ pub async fn run(url: &str) -> Outcome {
         !Request::new(&secret).accepted(db, &handler, &auth).await,
         "recreated connection requires a new configured policy",
     )?;
+    expect_refusal_reason(
+        &client,
+        1,
+        "webhook_disabled",
+        Some(1),
+        "recreated connection without enabled intake records webhook_disabled refusal",
+    )
+    .await?;
     connector
         .put_webhook_settings(
             db,
@@ -1035,6 +1266,119 @@ pub async fn run(url: &str) -> Outcome {
             },
         )
         .await?;
+
+    let mut inactive_tenant = Request::new(&secret);
+    inactive_tenant.set("x-people-tenant", b"99999");
+    inactive_tenant.sign(&secret);
+    let raw = inactive_tenant.delivery();
+    expect(
+        handler.0.verify(db, &raw, 99999).await.is_err(),
+        "inactive or missing tenant refuses machine verification",
+    )?;
+    expect_refusal_reason(
+        &client,
+        99999,
+        "tenant_inactive",
+        None,
+        "inactive tenant records tenant_inactive refusal",
+    )
+    .await?;
+
+    let handle_guard = Request::new(&secret);
+    let raw = handle_guard.delivery();
+    let scope = receiver_scope(db, &auth, 1).await?;
+    expect(
+        handler
+            .0
+            .handle(db, &scope, &raw, Box::new(()))
+            .await
+            .is_err(),
+        "wrong verification proof refuses in handling",
+    )?;
+    expect_refusal_reason(
+        &client,
+        1,
+        "invalid_verification",
+        None,
+        "wrong verification proof records invalid_verification refusal",
+    )
+    .await?;
+    let proof = handler
+        .0
+        .verify(db, &raw, 1)
+        .await
+        .map_err(|_| "verification failed")?;
+    expect(
+        handler.0.handle(db, &manager, &raw, proof).await.is_err(),
+        "user scope cannot record a machine receipt",
+    )?;
+    let (actor_type, actor_id, principal, payload) = latest_webhook_action(&client, 1).await?;
+    expect(
+        actor_type == "user"
+            && actor_id == 1
+            && principal.is_none()
+            && payload
+                == json!({"result": "refused", "reason": "invalid_principal", "platform_company_id": 1}),
+        "non-webhook principal records invalid_principal refusal",
+    )?;
+    let proof = handler
+        .0
+        .verify(db, &raw, 1)
+        .await
+        .map_err(|_| "verification failed")?;
+    let mut swapped_company = handle_guard.clone();
+    swapped_company.set("x-people-company", b"2");
+    let swapped_raw = swapped_company.delivery();
+    expect(
+        handler
+            .0
+            .handle(db, &scope, &swapped_raw, proof)
+            .await
+            .is_err(),
+        "swapped company between verify and handle refuses",
+    )?;
+    expect_refusal_reason(
+        &client,
+        1,
+        "company_mismatch",
+        Some(1),
+        "swapped company between verify and handle records company_mismatch refusal",
+    )
+    .await?;
+    let proof = handler
+        .0
+        .verify(db, &raw, 1)
+        .await
+        .map_err(|_| "verification failed")?;
+    connector.remove_connection(db, &manager, 1).await?;
+    connector
+        .configure_connection(db, &manager, 1, NATIVE_PROVIDER_ID)
+        .await?;
+    connector.set_enabled(db, &manager, 1, true).await?;
+    connector
+        .put_webhook_settings(
+            db,
+            &manager,
+            1,
+            WebhookSettingsUpdate {
+                secret: Some(secret.clone()),
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+    expect(
+        handler.0.handle(db, &scope, &raw, proof).await.is_err(),
+        "recreated connection between verify and handle refuses",
+    )?;
+    expect_refusal_reason(
+        &client,
+        1,
+        "connection_changed",
+        Some(1),
+        "recreated connection between verify and handle persists connection_changed refusal",
+    )
+    .await?;
 
     if let Ok(port) = std::env::var("WEBHOOK_PROOF_PORT") {
         let port = port.parse()?;
