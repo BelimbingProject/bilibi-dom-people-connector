@@ -1429,8 +1429,21 @@ fn table(
         .skip(((counts.page - 1) * counts.page_size) as usize)
         .take(counts.page_size as usize)
         .collect();
+    let pager_id = format!("{id}-pagination");
+    let mut pager = Pagination::new(&pager_id, counts, &list.spec().page_sizes);
+    pager.page_event = if event == "grid" {
+        "page"
+    } else {
+        "issues_page"
+    };
+    pager.filters_event = if event == "grid" {
+        "filters"
+    } else {
+        "issues_filters"
+    };
     let mut table = FlexTable::new(id, columns.flex_columns(), rows)
-        .sorted(list.sort_by.as_deref(), list.sort_dir);
+        .sorted(list.sort_by.as_deref(), list.sort_dir)
+        .pagination(pager);
     table.framed = framed;
     table.zoom = columns.zoom;
     table.suggestions = columns.flex_suggestions();
@@ -1438,23 +1451,7 @@ fn table(
     table.caption = caption;
     table.actions = true;
     table.empty = Some(TableEmpty::Content(Html::text(empty)));
-    let mut html = render(table)?;
-    if counts.total_pages > 1 {
-        let pager_id = format!("{id}-pagination");
-        let mut pager = Pagination::new(&pager_id, counts, &list.spec().page_sizes);
-        pager.page_event = if event == "grid" {
-            "page"
-        } else {
-            "issues_page"
-        };
-        pager.filters_event = if event == "grid" {
-            "filters"
-        } else {
-            "issues_filters"
-        };
-        html.push(&render(pager)?);
-    }
-    Ok(html)
+    render(table)
 }
 #[derive(Template)]
 #[template(path = "connections.html")]
