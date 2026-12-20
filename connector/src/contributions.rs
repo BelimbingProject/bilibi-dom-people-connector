@@ -8,8 +8,7 @@
 use crate::contracts::Providers;
 use crate::{Connector, MODULE, SERVICE};
 use bilibi_authz::{
-    CapabilityDefinition as C, StandingGrant, SystemPrincipalDefinition, VocabularyContribution,
-    STANDING_GRANTS, VOCABULARY,
+    CapabilityDefinition as C, SystemPrincipalDefinition, VocabularyContribution, VOCABULARY,
 };
 use bilibi_menu::{MenuItem, Requirement, ITEMS};
 use bilibi_module_registry::{Catalog, Contribution, Layer, Module, Provenance, Service};
@@ -98,15 +97,6 @@ inventory::submit! {
 inventory::submit! {
     Contribution::new(bilibi_integration::webhooks::WEBHOOKS, "people_connector/connector.native", provenance!(),
         &bilibi_integration::webhooks::Webhook { identifier: crate::WEBHOOK_IDENTIFIER, service: crate::WEBHOOK_SERVICE, receives_deliveries: true, default_verified_delivery_limit: None })
-}
-
-// The host seals this principal, named exactly as the public identifier, for
-// each verified delivery. The standing grant is the whole of what it can hold.
-inventory::submit! {
-    Contribution::new(STANDING_GRANTS, crate::WEBHOOK_IDENTIFIER, provenance!(), &StandingGrant {
-        principal: crate::WEBHOOK_IDENTIFIER,
-        capabilities: &[crate::WEBHOOK_INGEST],
-    })
 }
 
 // The policy is owner-encrypted on the connection row. Keep ciphertext out of
