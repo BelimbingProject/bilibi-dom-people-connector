@@ -358,7 +358,7 @@ impl State {
                         .backups()
                         .restore(db, scope, company, &p.id, &p.token, true)
                         .await;
-                    self.outcome(result,"Backup restored. Re-enter secrets on People connections before enabling webhook intake.");
+                    self.outcome(result, "Backup restored, so re-enter secrets on People connections before enabling webhook intake.");
                 }
             }
             "recover" => {
@@ -369,7 +369,19 @@ impl State {
                         .backups()
                         .recover(db, scope, company, id)
                         .await;
-                    match result {Ok(run) if run.state==crate::RunState::Succeeded=>self.outcome(Ok(run),"Recovery synchronisation completed."),Ok(_)=>self.flash=Some(("Recovery did not complete. Review connection health and sync outcomes.".into(),StatusKind::Error)),Err(e)=>self.outcome::<()>(Err(e),"")}
+                    match result {
+                        Ok(run) if run.state == crate::RunState::Succeeded => {
+                            self.outcome(Ok(run), "Recovery synchronisation completed.")
+                        }
+                        Ok(_) => {
+                            self.flash = Some((
+                                "Recovery failed, so check connection health and sync outcomes."
+                                    .into(),
+                                StatusKind::Error,
+                            ))
+                        }
+                        Err(e) => self.outcome::<()>(Err(e), ""),
+                    }
                 }
             }
             "purge" => {
@@ -379,7 +391,7 @@ impl State {
                     .backups()
                     .purge_expired(db, scope, company)
                     .await;
-                match result {Ok(r) if !r.errors.is_empty()=>self.flash=Some(("Some backups could not be removed. Review private storage settings and retry.".into(),StatusKind::Error)),r=>self.outcome(r,"Expired backup cleanup completed.")}
+                match result {Ok(r) if !r.errors.is_empty()=>self.flash=Some(("Some backups could not be removed, so check private storage settings and retry.".into(),StatusKind::Error)),r=>self.outcome(r,"Expired backup cleanup completed.")}
             }
             "retry_purge" => {
                 if let Some(id) = values.get("id") {
@@ -499,7 +511,7 @@ impl State {
                 id: "people-backups-policy",
                 items: facts,
             })?;
-            body.push(&Html::text("Backups exclude secrets. Retention is capped by the installation's private artifact retention; configure storage in Operator Settings."));
+            body.push(&Html::text("Backups exclude secrets, and retention is capped by private artifact retention in Operator Settings."));
             content.push(&render(Card {
                 title: "Backup policy",
                 body,
@@ -573,7 +585,7 @@ impl State {
                 &self.history,
                 rows,
                 "Recent connection backups",
-                "No backups created. Back up a configured native connection to begin.",
+                "No backups yet, so back up a configured native connection to begin.",
                 true,
             )?);
             content.push(&render(Card {
@@ -608,7 +620,7 @@ impl State {
                     "No cleanup holds.",
                     true,
                 )?;
-                body.push(&Html::text("Cleanup stopped after repeated failures. Review private storage in Operator Settings, then retry."));
+                body.push(&Html::text("Cleanup stopped after repeated failures, so check private storage in Operator Settings and retry."));
                 content.push(&render(Card {
                     title: "Held cleanup",
                     body,
@@ -650,7 +662,7 @@ impl State {
                     "No changes.",
                     false,
                 )?);
-                body.push(&Html::text("Directory contents and checkpoint cursor will be replaced. The checkpoint generation advances. Sync outcomes, reconciliation, audit history and webhook replay guards remain."));
+                body.push(&Html::text("Replaces directory contents and the checkpoint cursor and advances the generation, keeping sync outcomes, reconciliation, audit history and webhook replay guards."));
                 body.push(&button(
                     "people-backups-request-restore",
                     "request_restore",
@@ -685,7 +697,7 @@ impl State {
             render(ConfirmDialog {
                 id: "people-backups-confirm",
                 consequence: &consequence,
-                detail: "Configuration, checkpoint and directory records will be restored to the reviewed backup. Credentials and webhook secrets will be cleared; webhook intake will be disabled. This replaces current connector state.",
+                detail: "Restores configuration, checkpoint and directory records from the backup, clears credentials and webhook secrets, and disables webhook intake.",
                 confirm: "Restore",
                 working: "Restoring…",
                 confirm_event: "restore",
@@ -740,8 +752,8 @@ fn display(value: &Value) -> String {
 fn message_for(error: &ConnectorError) -> String {
     match error {
         ConnectorError::Disconnected => "Enable the native connection on People connections before recovery.".into(),
-        ConnectorError::CheckpointMoved => "The restored checkpoint was advanced by another sync. Use normal synchronisation on People connections.".into(),
-        ConnectorError::SyncInProgress => "A sync is running. Wait for its recorded outcome before backup or restore.".into(),
+        ConnectorError::CheckpointMoved => "Another sync advanced the restored checkpoint, so use normal synchronisation on People connections.".into(),
+        ConnectorError::SyncInProgress => "A sync is running, so wait until it finishes before backing up or restoring.".into(),
         ConnectorError::Unauthorized => "Connection management permission is required for this company.".into(),
         ConnectorError::FileStorage(bilibi_artifacts::Error::Policy) => "Configure private artifact storage in Operator Settings.".into(),
         ConnectorError::MappingChanged | ConnectorError::Unsupported => ConnectorError::ConnectionUnavailable.to_string(),

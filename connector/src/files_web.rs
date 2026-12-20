@@ -185,7 +185,7 @@ impl State {
         };
     }
     fn outcome<T>(&mut self, result: crate::Result<T>, message: &str) {
-        self.flash=Some(match result{Ok(_)=>(message.to_owned(),StatusKind::Success),Err(_)=>("File exchange refused. Check the connection, file policy and private storage settings.".into(),StatusKind::Error)});
+        self.flash=Some(match result{Ok(_)=>(message.to_owned(),StatusKind::Success),Err(_)=>("File exchange failed, so check the connection, file policy and private storage settings.".into(),StatusKind::Error)});
     }
     async fn event(
         &mut self,
@@ -505,7 +505,7 @@ impl State {
             render(ConfirmDialog {
                 id: "people-files-purge-confirm",
                 consequence: "Expired directory files for this company will be removed.",
-                detail: "Exchange receipts remain as audit history. Expired files are already unavailable for download.",
+                detail: "Exchange receipts stay as audit history, and expired files are already blocked from download.",
                 confirm: "Remove",
                 working: "Removing…",
                 confirm_event: "purge",

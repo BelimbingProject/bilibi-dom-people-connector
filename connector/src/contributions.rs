@@ -181,7 +181,7 @@ sync_policy!(
     1,
     1440,
     "Synchronisation run timeout",
-    "Minutes a pass may run before its outcome is recorded as unknown."
+    "Minutes a pass may run before the outcome is recorded as unknown."
 );
 
 // KC4: Bilimbi's five company file-exchange settings.
@@ -256,7 +256,7 @@ retention_setting!(
     true,
     3650,
     "Sync runs (days)",
-    "Keep sync history for this many days; blank keeps records."
+    "Keep sync history for this many days, blank keeps records."
 );
 retention_setting!(
     "webhook_days",
@@ -264,7 +264,7 @@ retention_setting!(
     true,
     3650,
     "Webhook deliveries (days)",
-    "Keep delivery history for this many days; blank keeps records."
+    "Keep delivery history for this many days, blank keeps records."
 );
 retention_setting!(
     "file_days",
@@ -272,7 +272,7 @@ retention_setting!(
     true,
     3650,
     "File receipts (days)",
-    "Keep expired file receipts for this many days; blank keeps records."
+    "Keep expired file receipts for this many days, blank keeps records."
 );
 retention_setting!(
     "batch_size",

@@ -426,7 +426,7 @@ impl State {
                     ],
                 })?;
             } else {
-                findings.push(&render(EmptyState::missing("No health check run","Run a check to review this company's connection, synchronisation, webhook and file exchange state.").id("people-doctor-empty"))?)
+                findings.push(&render(EmptyState::missing("No health check run","Run a check to review connection, synchronisation, webhook and file exchange state for this company.").id("people-doctor-empty"))?)
             }
             let values = serde_json::to_value(policy).map_err(|_| Error::Internal)?;
             let mut items = Vec::new();
@@ -448,7 +448,7 @@ impl State {
                 field.hint = format!(
                     "1–{max}{}",
                     if nullable {
-                        " days; blank keeps records"
+                        " days, blank keeps records"
                     } else {
                         ""
                     }
@@ -535,12 +535,18 @@ impl State {
                 errors,
             })?
         } else {
-            render(EmptyState::missing("Connection operations unavailable","Select an accessible company. A connection manager must have permission to manage it.").id("people-operations-unavailable"))?
+            render(
+                EmptyState::missing(
+                    "Connection operations unavailable",
+                    "Select an accessible company with connection management access.",
+                )
+                .id("people-operations-unavailable"),
+            )?
         };
         if !self.pages.connector.people_available() {
             let mut notice = render(EmptyState::missing(
                 "People is absent.",
-                "Mount People to review the workforce connection. Health checks and record cleanup remain available.",
+                "Mount People to review the workforce connection, while health checks and record cleanup stay available.",
             ).id("people-operations-people-absent"))?;
             notice.push(&content);
             content = notice;
@@ -556,7 +562,7 @@ impl State {
                         .map(|c| c.name.as_str())
                         .unwrap_or("this company")
                 ),
-                detail: "This cannot be undone. Each record is audited. Checkpoints, directory projections, reconciliation issues and audit history remain.",
+                detail: "Cannot be undone, and each deleted record is audited while keeping checkpoints, directory projections, reconciliation issues and audit history.",
                 confirm: "Purge",
                 working: "Purging…",
                 confirm_event: "purge",
