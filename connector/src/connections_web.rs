@@ -725,7 +725,7 @@ impl State {
             content.push(&render(
                 EmptyState::missing(
                     "No active company is available.",
-                    "Choose a company you can view to see its connection state.",
+                    "Choose a company you can view to see connection state.",
                 )
                 .id("people-connections-no-company"),
             )?);
@@ -735,7 +735,7 @@ impl State {
         if self.company.is_none() && !self.companies.is_empty() {
             content.push(&render(EmptyState::missing(
                 "No company is selected.",
-                "Choose a company you can view to see its connection state.",
+                "Choose a company you can view to see connection state.",
             ))?);
         }
         if let Some(selected) = self.selected() {
@@ -812,9 +812,9 @@ impl State {
                 selected.record.name
             );
             let detail = if selected.status.as_ref().is_ok_and(|s| s.credential_stored) {
-                "Its stored credential, signing secret, synchronised records and notification history are deleted. People records are not changed. You can connect again later."
+                "Deletes the stored credential, signing secret, synchronised records and notification history while keeping People records, and you can reconnect later."
             } else {
-                "Its synchronised records, signing secret and notification history are deleted. People records are not changed. You can connect again later."
+                "Deletes the signing secret, synchronised records and notification history while keeping People records, and you can reconnect later."
             };
             let mut body = Html::EMPTY;
             body.push(&render(ConfirmDialog {

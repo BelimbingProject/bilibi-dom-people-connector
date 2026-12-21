@@ -12,10 +12,10 @@
 {{ findings }}
 {% endcall %}
 {% call ui::card(id="people-retention",class="mt-5",role="region",labelledby="people-retention-heading") %}
-{% call ui::section_heading(id="people-retention-heading",title="Record retention",description="Unset periods keep records. Changes apply to the next purge.",actions=request) %}
+{% call ui::section_heading(id="people-retention-heading",title="Record retention",actions=request) %}
 {% endcall %}
 {{ policy }}
-<p class="text-sm text-muted mt-3">Purging removes replay history for old requests. Running syncs, each connection's latest and latest successful sync, and pending exchanges remain. File receipts remain until their bytes expire and cleanup succeeds. Webhook replay guards remain throughout the signing window.</p>
+<p class="text-sm text-muted mt-3">Purging deletes old replay history, keeping running syncs, the latest and latest successful syncs per connection, pending exchanges, unexpired receipts and webhook guards.</p>
 {{ purge }}
 {{ errors }}
 {% endcall %}
