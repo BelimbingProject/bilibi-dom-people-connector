@@ -160,14 +160,14 @@ impl Connector {
             checks.extend([
                 Finding::new("provider",if c.provider_contract_version==provider.contract_version{Good}else{Bad},"Provider contract","Reconfigure if the stored provider contract no longer matches the installed provider."),
                 Finding::new("credential",if credential{Good}else{Bad},"Provider credential",if provider.credential==Credential::None{"The co-located native provider requires no credential."}else{"Store the required encrypted credential on People connections."}),
-                Finding::new("adapter",if self.adapters.fetch(&provider.id).is_some(){Good}else{Bad},"Native adapter","Install the adapter that registers this provider's directory reads."),
+                Finding::new("adapter",if self.adapters.fetch(&provider.id).is_some(){Good}else{Bad},"Native adapter","Install the module for this provider."),
             ]);
         } else {
             checks.push(Finding::new(
                 "provider",
                 Bad,
                 "No supported provider",
-                "Choose the co-located native provider; remote and vendor transport are disabled.",
+                "Choose a provider on this server.",
             ));
         }
         if let Some(c) = &c {
@@ -239,7 +239,7 @@ impl Connector {
                 if missing {
                     "Store an encrypted signing secret or disable intake on People connections."
                 } else {
-                    "Intake is operator controlled; notifications do not run synchronisation."
+                    "Notifications do not run synchronisation."
                 },
             )
             .at(last),
@@ -263,7 +263,7 @@ impl Connector {
                 .get("artifacts.retention_days")
                 .is_some_and(|r| !r.value.is_null());
         checks.extend([
-            Finding::new("file_storage",if policy.enabled&&!storage_ok{Bad}else{Good},"Private file storage configuration","An installation operator must configure private document storage and document retention in System settings."),
+            Finding::new("file_storage",if policy.enabled&&!storage_ok{Bad}else{Good},"Private file storage configuration","Ask the server owner to configure file storage and file retention in System settings."),
             Finding::new("files",if policy.enabled&&!policy.json_enabled{Warning}else{Good},if policy.enabled{"File exchange enabled"}else{"File exchange disabled"},"Review format and private storage settings on File exchange."),
             Finding::tally("failed_files",counts.get(0),"Failed file exchanges","Review the exchange history and private storage settings before retrying."),
             Finding::tally("stalled_files",counts.get(1),"Abandoned file exchanges","Retry the file exchange to record abandonment and create a fresh receipt."),

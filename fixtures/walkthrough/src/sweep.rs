@@ -199,18 +199,18 @@ pub(super) async fn run(url: &str, action: &str) -> Result<()> {
             for (operation, message, withheld) in [
                 (
                     "connections",
-                    "People is not mounted",
+                    "Install People to see connection information.",
                     "id=\"people-connections-synchronise\"",
                 ),
                 (
                     "files",
-                    "People is not mounted",
+                    "Install People to use directory files.",
                     "id=\"people-files-export\"",
                 ),
-                ("operations", "People is absent", ""),
+                ("operations", "People is not installed", ""),
                 (
                     "backups",
-                    "People is absent",
+                    "People is not installed",
                     "id=\"people-backups-create\"",
                 ),
             ] {

@@ -1035,10 +1035,18 @@ pub(super) async fn run(url: &str) -> Result<()> {
         audit_count(db, "people_connector.connector.connection.remove").await?,
     );
     require(
-        b_sync.html.contains("You cannot change connections")
-            && b_doc.html.contains("must have permission")
-            && b_file.html.contains("You cannot change connections")
-            && b_backup.html.contains("management permission is required")
+        b_sync
+            .html
+            .contains(&bilibi_ui::forbidden("change connections for this company"))
+            && b_doc.html.contains(&bilibi_ui::forbidden(
+                "manage People connections for this company",
+            ))
+            && b_file
+                .html
+                .contains(&bilibi_ui::forbidden("change connections for this company"))
+            && b_backup.html.contains(&bilibi_ui::forbidden(
+                "manage connection backups for this company",
+            ))
             && a_sync
                 .as_ref()
                 .is_err_and(|e| agent_refused(e, "people_connector.connector.sync_policy.save"))

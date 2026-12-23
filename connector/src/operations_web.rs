@@ -236,7 +236,7 @@ impl State {
             self.pending_purge = false;
             self.policy = None;
             self.flash = Some((
-                "A connection manager must have permission to manage this company.".into(),
+                bilibi_ui::forbidden("manage People connections for this company"),
                 StatusKind::Error,
             ));
             return Ok(());
@@ -535,18 +535,17 @@ impl State {
                 errors,
             })?
         } else {
-            render(
-                EmptyState::missing(
-                    "Connection operations unavailable",
-                    "Select an accessible company with connection management access.",
-                )
-                .id("people-operations-unavailable"),
-            )?
+            let empty = if self.company.is_some() {
+                EmptyState::forbidden("manage People connections for this company")
+            } else {
+                EmptyState::missing("Connection operations unavailable", "Select a company.")
+            };
+            render(empty.id("people-operations-unavailable"))?
         };
         if !self.pages.connector.people_available() {
             let mut notice = render(EmptyState::missing(
-                "People is absent.",
-                "Mount People to review the workforce connection, while health checks and record cleanup stay available.",
+                "People is not installed",
+                "Install People to review the workforce connection; health checks and record cleanup stay available.",
             ).id("people-operations-people-absent"))?;
             notice.push(&content);
             content = notice;
@@ -599,7 +598,7 @@ impl State {
 }
 fn message(error: &crate::ConnectorError) -> String {
     match error {
-        crate::ConnectorError::Unauthorized => "A connection manager must have permission to manage this company.".into(),
+        crate::ConnectorError::Unauthorized => bilibi_ui::forbidden("manage People connections for this company"),
         crate::ConnectorError::NotFound => "Select an accessible active company.".into(),
         crate::ConnectorError::Failed(_) => "Record kept because the operation failed. Check database and audit storage, then retry.".into(),
         _ => error.to_string(),

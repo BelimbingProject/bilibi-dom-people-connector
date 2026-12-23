@@ -432,9 +432,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
     )
     .await?;
     require(
-        unconfirmed
-            .html
-            .contains("Someone else changed this connection."),
+        unconfirmed.html.contains(bilibi_ui::stale_record()),
         "remove requires server-held confirmation",
     )?;
     let requested = event(
@@ -489,7 +487,7 @@ pub async fn connections_page_walkthrough() -> Result<()> {
     require(
         denied
             .html
-            .contains("You cannot change connections for this company.")
+            .contains(&bilibi_ui::forbidden("change connections for this company"))
             && !denied.html.contains("people-connections-remove-confirm"),
         "revoked grant refuses stale confirmed removal",
     )?;

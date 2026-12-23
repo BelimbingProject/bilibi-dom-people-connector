@@ -185,7 +185,17 @@ impl State {
         };
     }
     fn outcome<T>(&mut self, result: crate::Result<T>, message: &str) {
-        self.flash=Some(match result{Ok(_)=>(message.to_owned(),StatusKind::Success),Err(_)=>("File exchange failed, so check the connection, file policy and private storage settings.".into(),StatusKind::Error)});
+        self.flash = Some(match result {
+            Ok(_) => (message.to_owned(), StatusKind::Success),
+            Err(crate::ConnectorError::Unauthorized) => (
+                bilibi_ui::forbidden("change connections for this company"),
+                StatusKind::Error,
+            ),
+            Err(_) => (
+                "File exchange failed, so check the connection, file policy and private storage settings.".into(),
+                StatusKind::Error,
+            ),
+        });
     }
     async fn event(
         &mut self,
@@ -230,7 +240,10 @@ impl State {
             let client = db.get().await.map_err(Error::from)?;
             if crate::authorize(&**client, scope, company).await.is_err() {
                 self.pending_purge = false;
-                self.flash=Some(("You cannot change connections for this company. Ask an administrator for access.".into(),StatusKind::Error));
+                self.flash = Some((
+                    bilibi_ui::forbidden("change connections for this company"),
+                    StatusKind::Error,
+                ));
                 return Ok(());
             }
         }
@@ -493,13 +506,12 @@ impl State {
                 people_available: self.pages.connector.people_available(),
             })?;
         } else {
-            content.push(&render(
-                EmptyState::missing(
-                    "File exchange is unavailable.",
-                    "A connection manager must select an accessible company.",
-                )
-                .id("people-files-unavailable"),
-            )?);
+            let empty = if self.company.is_some() {
+                EmptyState::forbidden("manage file exchange for this company")
+            } else {
+                EmptyState::missing("File exchange is unavailable.", "Select a company.")
+            };
+            content.push(&render(empty.id("people-files-unavailable"))?);
         }
         let dialog = if self.pending_purge {
             render(ConfirmDialog {

@@ -1,8 +1,8 @@
 {# Bilimbi Connector.Web.FilesLive: directory settings, review upload and recent receipts. #}
 {% import "components.html" as ui %}
 <section id="people-files-directory-section" class="mt-5 space-y-5">
-{% call ui::section_heading(title="Directory files",description="Imports are kept for review, so synchronise the connection to refresh live records.") %}{% endcall %}
-{% if !people_available %}<p>People is not mounted, so directory file import, export and downloads are unavailable.</p>{% endif %}
+{% call ui::section_heading(title="Directory files",description="Imports do not update live records. Synchronise the connection for that.") %}{% endcall %}
+{% if !people_available %}<p>Install People to use directory files.</p>{% endif %}
 {% if private_settings %}<a href="/system/settings">Private storage and retention settings</a>{% endif %}
 {{ policy }}
 {{ import }}
