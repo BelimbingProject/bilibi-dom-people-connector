@@ -1,0 +1,43 @@
+# Reference Interface copy check for a Bilibi Domain or Extension repository.
+# Copy it unchanged to .github/workflows/interface-copy.yml. It warns on added
+# lines whose interface text looks like AI-speak, jargon, US spelling, Title
+# Case, glossary synonyms, internal keys or hand-typed permission refusals, and
+# runs with --warn-only so it exits 0 while rolling out. The script comes from
+# Bilibi's main branch, not the pinned revision, so new checks reach every
+# repository at once without copying the script (docs/domain-ci/README.md).
+# Its own workflow so editing the pull request body re-runs it without compiling.
+name: Interface copy
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: interface-copy-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  interface-copy:
+    name: Interface copy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: container
+          fetch-depth: 0
+      - uses: actions/checkout@v7
+        with:
+          repository: BelimbingProject/bilibi
+          ref: main
+          path: bilibi
+          sparse-checkout: |
+            scripts/interface-copy.py
+          sparse-checkout-cone-mode: false
+      - run: python3 ../bilibi/scripts/interface-copy.py --warn-only --base "origin/${{ github.base_ref }}"
+        working-directory: container
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}

@@ -264,7 +264,7 @@ impl State {
             self.preview = None;
             self.confirming = false;
             self.flash = Some((
-                "Connection management permission is required for this company.".into(),
+                bilibi_ui::forbidden("manage connection backups for this company"),
                 StatusKind::Error,
             ));
             return Ok(());
@@ -511,7 +511,7 @@ impl State {
                 id: "people-backups-policy",
                 items: facts,
             })?;
-            body.push(&Html::text("Backups exclude secrets, and retention is capped by private artifact retention in Operator Settings."));
+            body.push(&Html::text("Backups exclude secrets, and retention is capped by file retention in System settings."));
             content.push(&render(Card {
                 title: "Backup policy",
                 body,
@@ -542,8 +542,8 @@ impl State {
             })?;
             if !available {
                 body.push(&render(EmptyState::missing(
-                    "People is absent.",
-                    "Mount People to back up or restore a connection.",
+                    "People is not installed",
+                    "Install People to back up or restore a connection.",
                 ))?);
             }
             let mut rows = Vec::new();
@@ -620,7 +620,7 @@ impl State {
                     "No cleanup holds.",
                     true,
                 )?;
-                body.push(&Html::text("Cleanup stopped after repeated failures, so check private storage in Operator Settings and retry."));
+                body.push(&Html::text("Cleanup stopped after repeated failures, so check file storage in System settings and retry."));
                 content.push(&render(Card {
                     title: "Held cleanup",
                     body,
@@ -677,13 +677,12 @@ impl State {
                 })?);
             }
         } else {
-            content.push(&render(
-                EmptyState::missing(
-                    "Backups unavailable",
-                    "Select an accessible active company with connection management permission.",
-                )
-                .id("people-backups-unavailable"),
-            )?);
+            let empty = if self.company.is_some() {
+                EmptyState::forbidden("manage connection backups for this company")
+            } else {
+                EmptyState::missing("Backups unavailable", "Select an active company.")
+            };
+            content.push(&render(empty.id("people-backups-unavailable"))?);
         }
         let consequence = format!(
             "Connection state for {} will be replaced.",
@@ -754,8 +753,8 @@ fn message_for(error: &ConnectorError) -> String {
         ConnectorError::Disconnected => "Enable the native connection on People connections before recovery.".into(),
         ConnectorError::CheckpointMoved => "Another sync advanced the restored checkpoint, so use normal synchronisation on People connections.".into(),
         ConnectorError::SyncInProgress => "A sync is running, so wait until it finishes before backing up or restoring.".into(),
-        ConnectorError::Unauthorized => "Connection management permission is required for this company.".into(),
-        ConnectorError::FileStorage(bilibi_artifacts::Error::Policy) => "Configure private artifact storage in Operator Settings.".into(),
+        ConnectorError::Unauthorized => bilibi_ui::forbidden("manage connection backups for this company"),
+        ConnectorError::FileStorage(bilibi_artifacts::Error::Policy) => "Configure file storage in System settings.".into(),
         ConnectorError::MappingChanged | ConnectorError::Unsupported => ConnectorError::ConnectionUnavailable.to_string(),
         e @ (ConnectorError::PreviewChanged | ConnectorError::PreviewExpired | ConnectorError::ConnectionChanged | ConnectorError::ConnectionUnavailable | ConnectorError::BackupIntegrity | ConnectorError::BackupCleanupPending | ConnectorError::RestoreRequired | ConnectorError::PeopleUnavailable | ConnectorError::CompanyArchived) => e.to_string(),
         _ => ConnectorError::InvalidBackup.to_string(),

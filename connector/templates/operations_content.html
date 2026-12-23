@@ -15,7 +15,7 @@
 {% call ui::section_heading(id="people-retention-heading",title="Record retention",actions=request) %}
 {% endcall %}
 {{ policy }}
-<p class="text-sm text-muted mt-3">Purging deletes old replay history, keeping running syncs, the latest and latest successful syncs per connection, pending exchanges, unexpired receipts and webhook guards.</p>
+<p class="text-sm text-muted mt-3">Deletes old sync history. Recent and running syncs are kept.</p>
 {{ purge }}
 {{ errors }}
 {% endcall %}

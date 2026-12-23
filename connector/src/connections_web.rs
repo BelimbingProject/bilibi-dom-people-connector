@@ -776,7 +776,16 @@ impl State {
                             })?);
                         }
                     } else {
-                        body.push(&render(if status.state == ConnectionState::Disconnected { EmptyState::missing("No workforce connection is configured.", "Ask someone who can manage People connections to choose a provider.").id("people-connections-disconnected") } else { EmptyState::forbidden("change People connections for this company").id("people-connections-read-only") })?);
+                        body.push(&render(if status.state == ConnectionState::Disconnected {
+                            EmptyState::missing(
+                                "No workforce connection is configured.",
+                                "Ask your administrator to choose a provider.",
+                            )
+                            .id("people-connections-disconnected")
+                        } else {
+                            EmptyState::forbidden("change People connections for this company")
+                                .id("people-connections-read-only")
+                        })?);
                     }
                     content.push(&render(bilibi_ui::Card {
                         id: "people-connections-status",
@@ -1154,24 +1163,19 @@ impl State {
         })?;
         let mut actions = Html::EMPTY;
         if self.can_manage && self.pages.connector.people_available() {
-            actions = render(SyncButtons {
-                key: self.sync_keys.back().map(String::as_str).unwrap_or(""),
-                disabled: status.state != ConnectionState::Enabled
-                    || !self
-                        .pages
-                        .connector
-                        .adapters()
-                        .serves(status.provider_id.as_deref().unwrap_or("")),
-            })?;
-            if !self
+            let served = self
                 .pages
                 .connector
                 .adapters()
-                .serves(status.provider_id.as_deref().unwrap_or(""))
-            {
+                .serves(status.provider_id.as_deref().unwrap_or(""));
+            actions = render(SyncButtons {
+                key: self.sync_keys.back().map(String::as_str).unwrap_or(""),
+                disabled: status.state != ConnectionState::Enabled || !served,
+            })?;
+            if !served {
                 actions.push(&render(EmptyState::missing(
                     "Synchronisation is unavailable.",
-                    "No adapter serves this provider yet, so it cannot be synchronised.",
+                    "This provider cannot be synchronised yet.",
                 ))?);
             }
         }
@@ -1431,15 +1435,10 @@ fn table(
         .collect();
     let pager_id = format!("{id}-pagination");
     let mut pager = Pagination::new(&pager_id, counts, &list.spec().page_sizes);
-    pager.page_event = if event == "grid" {
-        "page"
+    (pager.page_event, pager.filters_event) = if event == "grid" {
+        ("page", "filters")
     } else {
-        "issues_page"
-    };
-    pager.filters_event = if event == "grid" {
-        "filters"
-    } else {
-        "issues_filters"
+        ("issues_page", "issues_filters")
     };
     let mut table = FlexTable::new(id, columns.flex_columns(), rows)
         .sorted(list.sort_by.as_deref(), list.sort_dir)

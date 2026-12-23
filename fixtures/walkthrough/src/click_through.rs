@@ -251,22 +251,22 @@ pub(super) async fn run(url: &str) -> Result<()> {
         (
             "connections",
             json!({"type":"set_enabled","enabled":"false"}),
-            "You cannot change connections",
+            "You do not have permission to change connections for this company. Ask your administrator if you need access.",
         ),
         (
             "files",
             json!({"type":"export"}),
-            "You cannot change connections",
+            "You do not have permission to change connections for this company. Ask your administrator if you need access.",
         ),
         (
             "operations",
             json!({"type":"run_doctor"}),
-            "must have permission",
+            "You do not have permission to manage People connections for this company. Ask your administrator if you need access.",
         ),
         (
             "backups",
             json!({"type":"backup"}),
-            "management permission is required",
+            "You do not have permission to manage connection backups for this company. Ask your administrator if you need access.",
         ),
     ] {
         let mut page = mount(db, &services, &manager, operation, "1").await?;

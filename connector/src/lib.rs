@@ -107,7 +107,7 @@ pub type Result<T> = std::result::Result<T, ConnectorError>;
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectorError {
     #[error(
-        "The backup operation was refused. Check access, connection health and private artifact storage, then preview again."
+        "The backup operation was refused. Check access, connection health and file storage, then preview again."
     )]
     InvalidBackup,
     #[error("Enter a whole number within the stated range.")]
@@ -123,15 +123,15 @@ pub enum ConnectorError {
     #[error("The preview expired. Preview the backup again.")]
     PreviewExpired,
     #[error(
-        "The backup operation was refused. Check access, connection health and private artifact storage, then preview again."
+        "The backup operation was refused. Check access, connection health and file storage, then preview again."
     )]
     InvalidConfirmation,
     #[error(
-        "The backup operation was refused. Check access, connection health and private artifact storage, then preview again."
+        "The backup operation was refused. Check access, connection health and file storage, then preview again."
     )]
     ConfirmationRequired,
     #[error(
-        "The backup operation was refused. Check access, connection health and private artifact storage, then preview again."
+        "The backup operation was refused. Check access, connection health and file storage, then preview again."
     )]
     AlreadyRestored,
     #[error("Restore this backup before requesting recovery.")]
@@ -143,7 +143,7 @@ pub enum ConnectorError {
     )]
     BackupCleanupPending,
     /// A denied or unknown capability, or a company outside the actor's reach.
-    #[error("You cannot change connections for this company. Ask an administrator for access.")]
+    #[error("{}", bilibi_ui::forbidden("change connections for this company"))]
     Unauthorized,
     /// A company the scope cannot see (missing, deleted, another tenant's),
     /// or no workforce identity for it.
@@ -156,7 +156,7 @@ pub enum ConnectorError {
     #[error("{}", not_current_sentence(.0))]
     NotCurrent(Freshness),
     /// No mounted module answers the People directory port.
-    #[error("People is not mounted. Connection information cannot be shown.")]
+    #[error("Install People to see connection information.")]
     PeopleUnavailable,
     /// The stored mapping no longer matches what Workforce reports.
     #[error("The workforce mapping changed. Choose the provider again first.")]
@@ -175,9 +175,9 @@ pub enum ConnectorError {
     InvalidCredential,
     #[error("Another company is already connected to this workforce company.")]
     WorkforceCompanyTaken,
-    #[error("Someone else changed this connection. Review it and try again.")]
+    #[error("{}", bilibi_ui::stale_record())]
     Conflict,
-    #[error("No adapter serves this provider yet, so it cannot be synchronised.")]
+    #[error("This provider cannot be synchronised yet.")]
     AdapterUnavailable,
     #[error("A synchronisation is already running for this company. Try again when it finishes.")]
     SyncInProgress,
@@ -191,7 +191,7 @@ pub enum ConnectorError {
     InvalidWebhookSettings,
     #[error("Store a webhook signing secret before enabling intake.")]
     WebhookSecretMissing,
-    #[error("The checkpoint changed. Review it and try again.")]
+    #[error("{}", bilibi_ui::stale_record())]
     CheckpointMoved,
     #[error("Audit is unavailable. Restore audit storage and retry.")]
     AuditUnavailable,
