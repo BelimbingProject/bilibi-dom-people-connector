@@ -18,7 +18,7 @@
 //! workforce company, and a company of another tenant.
 //!
 //! A `bilibi-web run` against the same database then shows Administration ›
-//! System › Integrations › People connections in the sidebar for the manager
+//! System › People connections in the sidebar for the manager
 //! (the page itself lands with port plan row KC2).
 //!
 //! Never a product dependency, and never run against a real install: the
