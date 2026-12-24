@@ -10,7 +10,6 @@ publish = false
 bilibi-database.workspace = true
 bilibi-module-registry.workspace = true
 bilibi-ports.workspace = true
-bilibi-tenancy.workspace = true
 bilibi-people-connector-connector = { path = "../connector" }
 inventory.workspace = true
 jiff = "0.2.38"

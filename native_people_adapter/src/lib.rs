@@ -22,7 +22,7 @@ inventory::submit! {
         id: MODULE,
         layer: Layer::Domains,
         dependencies: &[
-            "base/database", "base/module_registry", "base/ports", "base/tenancy",
+            "base/database", "base/module_registry", "base/ports",
             "people_connector/connector",
         ],
         migrations: &[],
