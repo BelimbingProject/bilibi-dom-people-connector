@@ -1,7 +1,7 @@
 //! What the Connector adds to the shared catalogs (Bilimbi
 //! `Connector.Contributions`): the module descriptor with its migration and
 //! facade service, the `people-connector` Authz domain with its two
-//! capabilities, the menu leaf under Administration › System › Integrations,
+//! capabilities, the menu leaf under Administration › System,
 //! and the encrypted company setting that holds a provider credential.
 //! Routes, the page writes and the other eighteen settings land with their
 //! slices (port plan rows KC1 to KC6).
@@ -123,14 +123,14 @@ inventory::submit! {
     })
 }
 
-// Administration › System › Integrations › People connections, with Bilimbi's
-// id, label, order and capability; the route enforces the capability again.
+// Administration › System › People connections, with Bilimbi's
+// id, label and capability; the route enforces the capability again.
 inventory::submit! {
     Contribution::new(ITEMS, "admin.system.integrations.people-connections", provenance!(),
         &MenuItem::page("admin.system.integrations.people-connections", "People connections", CONNECTIONS_PATH)
-            .under("admin.system.integrations")
+            .under("admin.system")
             .requires(Requirement::Capability(VIEW))
-            .order(50))
+            .order(35))
 }
 
 /// A non-empty text of at most 4,096 bytes, or null.

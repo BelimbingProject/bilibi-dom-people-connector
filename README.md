@@ -11,7 +11,7 @@ does not build on its own.
 
 | Module | Descriptor ID | Crate | Owns |
 | --- | --- | --- | --- |
-| [`connector/`](connector/README.md) | `people_connector/connector` | `bilibi-people-connector-connector` | the provider-neutral contracts (`Capability`, `Provider`, `Registry`, `Providers::installed`: the native `people.native` provider only), each company's connection with both company axes (`people_connector_connections`), the encrypted provider credential (`people-connector.connection.credential`, stored or cleared, never shown), the `people-connector` Authz domain with `connections.view` and `connections.manage`, the menu leaf Administration › System › Integrations › People connections, and the read-port seam (`ReadPort`, `PortAuthorization`, `PortRequest`, `Page`) with the `Adapters` catalog adapter modules contribute to |
+| [`connector/`](connector/README.md) | `people_connector/connector` | `bilibi-people-connector-connector` | the provider-neutral contracts (`Capability`, `Provider`, `Registry`, `Providers::installed`: the native `people.native` provider only), each company's connection with both company axes (`people_connector_connections`), the encrypted provider credential (`people-connector.connection.credential`, stored or cleared, never shown), the `people-connector` Authz domain with `connections.view` and `connections.manage`, the menu leaf Administration › System › People connections, and the read-port seam (`ReadPort`, `PortAuthorization`, `PortRequest`, `Page`) with the `Adapters` catalog adapter modules contribute to |
 
 The second Bilimbi module, `people_connector/native_people_adapter`, lands
 beside it in a later slice of the port: it contributes the adapter that
@@ -83,7 +83,7 @@ APP_ORIGIN=http://localhost:3000 cargo run -p bilibi-web -- run
 The settings key is an ephemeral key for the encrypted credential setting;
 never reuse a production key. Sign in at <http://localhost:3000> as
 `manager@example.test` (password `bilibi-dev`): the sidebar shows
-Administration › System › Integrations › People connections. The page
+Administration › System › People connections. The page
 behind the leaf lands with the connections page slice (KC2).
 
 ## Checks
