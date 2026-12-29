@@ -70,6 +70,8 @@ jobs:
         uses: actions/checkout@v7
         with:
           path: container
+          # Full history, so the source rules can tell a new problem from an old one.
+          fetch-depth: 0
           fetch-tags: true
 
       - name: Read the pinned Platform revision
@@ -170,6 +172,8 @@ jobs:
         uses: actions/checkout@v7
         with:
           path: container
+          # Full history, so the source rules can tell a new problem from an old one.
+          fetch-depth: 0
           fetch-tags: true
 
       - name: Read the pinned Platform revision
