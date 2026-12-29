@@ -101,12 +101,12 @@ does.
 
 `.github/workflows/ci.yml` is Bilibi's reference Domain workflow
 (`docs/domain-ci/ci.yml`) with the container ID set, plus a second job. Both
-check out Bilibi at the revision in
-[`.github/bilibi-revision`](.github/bilibi-revision), move this repository
-to `apps/domains/people_connector`, run `scripts/domain-ci.sh` and verify the
-gates left the repository unchanged. `Mounted in Bilibi` runs the connector
-alone (the job Bilibi's catalogue looks for). `Mounted in Bilibi with People`
-also clones `bilibi-dom-people` at `main` into `apps/domains/people` first,
+call Bilibi's shared `domain.yml`, which checks out Bilibi at the revision in
+[`.github/bilibi-revision`](.github/bilibi-revision), moves this repository
+to `apps/domains/people_connector`, runs `scripts/domain-ci.sh` and verifies
+the gates left the repository unchanged. `Mounted in Bilibi` runs the
+connector alone (the job Bilibi's catalogue looks for).
+`Mounted in Bilibi with People` also mounts `bilibi-dom-people` at `main`,
 the topology an adopter runs. Bump the revision to build against a newer
 Platform.
 
