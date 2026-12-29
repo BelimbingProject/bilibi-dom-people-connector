@@ -31,7 +31,7 @@ concurrency:
 jobs:
   mounted:
     name: Mounted in Bilibi
-    uses: BelimbingProject/bilibi/.github/workflows/domain.yml@fm/patterns-followups
+    uses: BelimbingProject/bilibi/.github/workflows/domain.yml@main
     with:
       container_id: people_connector
 
@@ -41,7 +41,7 @@ jobs:
   # request can select an official People companion branch. Other runs use main.
   with_people:
     name: Mounted in Bilibi with People
-    uses: BelimbingProject/bilibi/.github/workflows/domain.yml@fm/patterns-followups
+    uses: BelimbingProject/bilibi/.github/workflows/domain.yml@main
     with:
       container_id: people_connector
       beside: domains/people
