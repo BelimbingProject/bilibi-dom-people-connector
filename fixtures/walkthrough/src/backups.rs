@@ -120,6 +120,9 @@ pub async fn backup_walkthrough() -> Result<()> {
         .set_enforced(false);
     let auth = services.get::<Authentication>("base/tenancy.authentication")?;
     let mut client = bilibi_walkthrough_fixture::checking().await?;
+    // The second connection manager needs a desk at the company: without one it is refused
+    // before the confirmation is compared, which proves nothing about the binding.
+    client.execute("INSERT INTO user_desks(tenant_id,user_id,company_id) VALUES(1,4,1) ON CONFLICT DO NOTHING",&[]).await?;
     let admin = auth
         .authenticate(&**client, 1, 4, "backups-fixture".into())
         .await?;
@@ -478,6 +481,10 @@ pub async fn backup_walkthrough() -> Result<()> {
             .iter()
             .any(|c| c.label.contains("Name") && c.before != c.after),
         "preview includes changed directory facts",
+    )?;
+    require(
+        backup.summary(db, &admin, 1).await.is_ok(),
+        "a second connection manager reaches the same company's backups",
     )?;
     require(
         matches!(
