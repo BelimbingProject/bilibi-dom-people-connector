@@ -219,20 +219,14 @@ pub async fn connections_page_walkthrough() -> Result<()> {
             )),
         )
         .await?;
-    // Both list every company of the tenant, so the company table has pages.
-    for account in [1, 2] {
-        grants
-            .set_direct(
-                db,
-                &admin,
-                account,
-                "admin.company.tenant-wide.manage",
-                Some(bilibi_authz::grants::Direct::Allow(
-                    bilibi_authz::Reach::All,
-                )),
-            )
-            .await?;
-    }
+    // The page lists the companies an account can work in: the manager and the
+    // viewer work in all of them, so the company table has pages.
+    client
+        .execute(
+            "UPDATE users SET all_desks=true WHERE tenant_id=1 AND id IN (1,2)",
+            &[],
+        )
+        .await?;
     let users = services.get::<UserService>("core/user.accounts")?;
     let login = users
         .login(
