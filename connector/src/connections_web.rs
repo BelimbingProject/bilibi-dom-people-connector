@@ -304,7 +304,8 @@ impl State {
         payload: &serde_json::Value,
     ) -> Result<()> {
         let event = payload["type"].as_str().unwrap_or("");
-        let values = params::string_values_checked(payload, params::FIELD_LIMIT)
+        // The longest field here is a secret; the default limit would refuse it.
+        let values = params::string_values_checked(payload, crate::CREDENTIAL_MAX_BYTES)
             .map_err(bilibi_database::Error::refused)?;
         match event {
             "clear-flash" => {
@@ -574,8 +575,9 @@ impl State {
                 self.outcome(result, "Synchronisation policy saved.");
             }
             "save_webhook" => {
-                let form = params::form_values_checked(payload, "webhook", params::FIELD_LIMIT)
-                    .map_err(bilibi_database::Error::refused)?;
+                let form =
+                    params::form_values_checked(payload, "webhook", crate::CREDENTIAL_MAX_BYTES)
+                        .map_err(bilibi_database::Error::refused)?;
                 let parsed = (|| {
                     let enabled = form
                         .get("enabled")
