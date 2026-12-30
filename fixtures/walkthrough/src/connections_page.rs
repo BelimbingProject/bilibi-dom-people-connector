@@ -2,31 +2,57 @@
 use bilibi_authz::grants::Grants;
 use bilibi_database::Error;
 use bilibi_module_registry::Services;
-use bilibi_people_connector_connector::{
-    ConnectionState, Connector, Page, PortAuthorization, PortContext, PortRequest, ReadFuture,
-    ReadPort, MANAGE, SERVICE, VIEW,
-};
+use bilibi_people_connector_connector::{ConnectionState, Connector, MANAGE, SERVICE, VIEW};
+use bilibi_ports::{PortClient, PortFuture, PortProvider};
 use bilibi_tenancy::{Authentication, Scope};
 use bilibi_ui::page::{LiveBody, LiveInput, LiveRequest, LiveState, PageRequest, PageService};
 use bilibi_user::UserService;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-/// A fixture directory, contributed only by the browser/proof examples.
-/// One malformed fact creates an issue beside the accepted records.
+/// Fixture-only People directory port, contributed by the connection examples
+/// and read through the real native adapter. The nameless employee is a
+/// malformed fact: it creates an issue beside the accepted records.
 pub struct ConnectionsDirectory;
-impl ReadPort for ConnectionsDirectory {
-    fn read<'a>(
-        &'a self,
-        context: PortContext<'a>,
-        auth: &'a PortAuthorization<'a>,
-        request: &'a PortRequest,
-    ) -> ReadFuture<'a> {
+impl PortProvider for ConnectionsDirectory {
+    fn call<'a>(&'a self, client: PortClient<'a>, scope: &'a Scope, body: Value) -> PortFuture<'a> {
         Box::pin(async move {
-            let mut page: Page = crate::BackupDirectory.read(context, auth, request).await?;
-            if auth.capability == "employee_directory" {
-                page.entries.push(json!({"malformed":true}));
-            }
+            // The company answer also checks the caller against the company.
+            let company = crate::backups::BackupCompanyPort
+                .call(client, scope, body.clone())
+                .await?;
+            let fact = |kind: &str| {
+                let mut value = company["value"].clone();
+                value["reference"] =
+                    json!({"source_id":"people/native","type":kind,"stable_id":kind});
+                value["company_reference"] = company["value"]["reference"].clone();
+                value
+            };
+            let (list, entries) = match body["read"].as_str() {
+                Some("company") => return Ok(company),
+                Some("employees") => {
+                    let mut employee = fact("employee");
+                    employee["employee_number"] = json!("FIXTURE");
+                    employee["display_name"] = json!("Fixture directory fact");
+                    let mut nameless = employee.clone();
+                    nameless["reference"]["stable_id"] = json!("nameless");
+                    nameless["display_name"] = json!("");
+                    ("employees", vec![employee, nameless])
+                }
+                Some("positions") => {
+                    let mut position = fact("position");
+                    position["code"] = json!("FIXTURE");
+                    position["version"] = json!(1);
+                    position["vacant"] = json!(true);
+                    position["assignments_incomplete"] = json!(false);
+                    position["assignments"] = json!([]);
+                    ("positions", vec![position])
+                }
+                _ => return Err(Error::Invalid),
+            };
+            let mut page = json!({"freshness":"current","snapshot":true,"next_cursor":null,
+                "watermark":jiff::Timestamp::now().to_string()});
+            page[list] = Value::Array(entries);
             Ok(page)
         })
     }
@@ -193,16 +219,12 @@ pub async fn connections_page_walkthrough() -> Result<()> {
             )),
         )
         .await?;
-    // The viewer has no company affiliation in the Platform fixture.
-    grants
-        .set_direct(
-            db,
-            &admin,
-            2,
-            "admin.company.tenant-wide.manage",
-            Some(bilibi_authz::grants::Direct::Allow(
-                bilibi_authz::Reach::All,
-            )),
+    // The page lists the companies an account can work in: the manager and the
+    // viewer work in all of them, so the company table has pages.
+    client
+        .execute(
+            "UPDATE users SET all_desks=true WHERE tenant_id=1 AND id IN (1,2)",
+            &[],
         )
         .await?;
     let users = services.get::<UserService>("core/user.accounts")?;
