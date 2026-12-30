@@ -219,18 +219,20 @@ pub async fn connections_page_walkthrough() -> Result<()> {
             )),
         )
         .await?;
-    // The viewer has no company affiliation in the Platform fixture.
-    grants
-        .set_direct(
-            db,
-            &admin,
-            2,
-            "admin.company.tenant-wide.manage",
-            Some(bilibi_authz::grants::Direct::Allow(
-                bilibi_authz::Reach::All,
-            )),
-        )
-        .await?;
+    // Both list every company of the tenant, so the company table has pages.
+    for account in [1, 2] {
+        grants
+            .set_direct(
+                db,
+                &admin,
+                account,
+                "admin.company.tenant-wide.manage",
+                Some(bilibi_authz::grants::Direct::Allow(
+                    bilibi_authz::Reach::All,
+                )),
+            )
+            .await?;
+    }
     let users = services.get::<UserService>("core/user.accounts")?;
     let login = users
         .login(
