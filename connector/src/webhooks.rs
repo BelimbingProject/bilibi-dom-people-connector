@@ -2,8 +2,9 @@
 //! The sender has no login identity. Policy lives on our company connection;
 //! Settings supplies owner-secret encryption, never a fabricated account scope.
 use crate::{
-    authorize, connections, people, require_mapping, require_writable, webhook_store, Connection,
-    Connector, ConnectorError, Result, Status, NATIVE_PROVIDER_ID,
+    authorize, connections, people, require_mapping, require_writable,
+    shared::{digest, key_valid},
+    webhook_store, Connection, Connector, ConnectorError, Result, Status, NATIVE_PROVIDER_ID,
 };
 use bilibi_audit::{record_action, Attribution};
 use bilibi_database::{Db, Error};
@@ -15,7 +16,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use tokio_postgres::GenericClient;
 
 pub const WEBHOOK_IDENTIFIER: &str = "people-native";
@@ -633,11 +634,11 @@ impl<'a> Fields<'a> {
             .ok_or(RefusalReason::InvalidHeaders)?;
         let nonce = request
             .header_str("x-people-nonce")
-            .filter(|v| valid_key(v))
+            .filter(|v| key_valid(v))
             .ok_or(RefusalReason::InvalidHeaders)?;
         let delivery = request
             .header_str("x-people-delivery")
-            .filter(|v| valid_key(v))
+            .filter(|v| key_valid(v))
             .ok_or(RefusalReason::InvalidHeaders)?;
         let signature = request
             .header_str("x-people-signature")
@@ -670,14 +671,4 @@ fn positive_integer(text: &str) -> std::result::Result<i64, RefusalReason> {
         return Err(RefusalReason::InvalidHeaders);
     }
     text.parse().map_err(|_| RefusalReason::InvalidHeaders)
-}
-fn valid_key(text: &str) -> bool {
-    (1..=100).contains(&text.len())
-        && text.as_bytes()[0].is_ascii_alphanumeric()
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-}
-fn digest(bytes: &[u8]) -> String {
-    data_encoding::HEXLOWER.encode(&Sha256::digest(bytes))
 }

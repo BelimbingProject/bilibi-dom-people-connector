@@ -38,6 +38,7 @@ mod agent;
 mod doctor;
 mod operations_web;
 mod retention;
+mod shared;
 pub use doctor::{DoctorReport, Finding, FindingState};
 pub use retention::{PurgeResult, RetentionPolicy, RetentionRecord, RETENTION_FIELDS};
 mod backup;

@@ -1,5 +1,5 @@
 //! Bilimbi Connector.Web.FilesLive and FilesController; server-owned uploads and confirmation.
-use crate::{Connector, FilePolicy, FileSummary, MANAGE};
+use crate::{shared::render, Connector, FilePolicy, FileSummary, MANAGE};
 use askama::Template;
 use bilibi_agent_api::page::PageContracts;
 use bilibi_database::{Db, Error, Result};
@@ -543,9 +543,6 @@ impl State {
         .render()
         .map_err(|_| Error::Internal)
     }
-}
-fn render(template: impl Template) -> Result<Html> {
-    Html::render(&template).map_err(|_| Error::Internal)
 }
 #[derive(Template)]
 #[template(path = "files.html")]

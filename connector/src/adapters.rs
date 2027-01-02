@@ -76,8 +76,8 @@ pub enum Freshness {
 }
 
 /// One page an adapter returns for a [`PortRequest`]. `entries` holds the
-/// provider's directory records as the sync engine reads them (port plan row
-/// KC1 types them); `next_cursor` is `None` on the last page of a pass;
+/// provider's directory records as the sync engine reads them;
+/// `next_cursor` is `None` on the last page of a pass;
 /// `resume_cursor` is what the next `Changes` pass presents as `since`;
 /// `as_of` is the provider watermark for the page; a stale or unavailable
 /// page stops the pass before anything is applied; `snapshot` is true when

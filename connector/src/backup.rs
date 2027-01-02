@@ -1,8 +1,8 @@
 //! Bilimbi Connector.Backup: private snapshots, actor/state-bound restore and ordinary sync recovery.
 use crate::{
     authorize, backup_store as store, connections, people, require_mapping, require_writable,
-    sync_store, Connection, Connector, ConnectorError, Result, Status, SyncOptions, SyncRun,
-    CREDENTIAL_KEY, NATIVE_PROVIDER_ID,
+    shared::digest, sync_store, Connection, Connector, ConnectorError, Result, Status, SyncOptions,
+    SyncRun, CREDENTIAL_KEY, NATIVE_PROVIDER_ID,
 };
 use bilibi_artifacts::{Operation, Owner, Reference};
 use bilibi_database::{Db, Error, MutationTransaction};
@@ -12,7 +12,6 @@ use bilibi_tenancy::{OrganisationDirectory, ProofFuture, Scope};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use tokio_postgres::GenericClient;
 
@@ -130,12 +129,6 @@ impl Connector {
     pub fn backups(&self) -> Backup<'_> {
         Backup { connector: self }
     }
-}
-fn digest(bytes: impl AsRef<[u8]>) -> String {
-    Sha256::digest(bytes.as_ref())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 fn at(row: &Value, key: &str) -> Option<Timestamp> {
     row[key].as_str()?.parse().ok()
@@ -360,7 +353,7 @@ impl Backup<'_> {
                     b["stable_id"].as_str(),
                 ))
         });
-        // Preserve Bilimbi's JSON policy names while reading KC3's connection-owned policy.
+        // Preserve Bilimbi's JSON policy names while reading the connection-owned webhook policy.
         let keys = &SETTING_KEYS[..8];
         let mut settings = self
             .connector

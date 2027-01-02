@@ -1,4 +1,5 @@
 //! KC4 disposable-database proof of Bilimbi Connector.FileExchange. No product registrations.
+use crate::support::{require, Result};
 use bilibi_authz::grants::Grants;
 use bilibi_database::{Error, MutationBoundary};
 use bilibi_module_registry::{
@@ -14,7 +15,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 static REMAPPED: AtomicBool = AtomicBool::new(false);
 /// Fixture-only company port with deliberately different platform/workforce identities.
 pub struct FileCompanyPort;
@@ -83,13 +83,6 @@ static ADAPTER: Contribution = Contribution::new(
         port: &Directory,
     },
 );
-fn require(ok: bool, message: &str) -> Result<()> {
-    if !ok {
-        return Err(format!("FAIL {message}").into());
-    }
-    println!("PASS {message}");
-    Ok(())
-}
 fn wire(records: Value) -> Value {
     json!({"format":"people-directory-v1","tenant_id":1,"platform_company_id":1,"workforce_source_id":"people/native","workforce_company_id":1001,"records":records})
 }

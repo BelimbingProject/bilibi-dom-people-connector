@@ -1,5 +1,7 @@
 //! Mirrors Bilimbi Connector.Web.OperationsLive, using shared live and table controls.
-use crate::{Connector, FindingState, PurgeResult, RetentionPolicy, MANAGE, RETENTION_FIELDS};
+use crate::{
+    shared::render, Connector, FindingState, PurgeResult, RetentionPolicy, MANAGE, RETENTION_FIELDS,
+};
 use askama::Template;
 use bilibi_agent_api::page::PageContracts;
 use bilibi_database::{Db, Error, Result};
@@ -603,9 +605,6 @@ fn message(error: &crate::ConnectorError) -> String {
         crate::ConnectorError::Failed(_) => "Record kept because the operation failed. Check database and audit storage, then retry.".into(),
         _ => error.to_string(),
     }
-}
-fn render(template: impl Template) -> Result<Html> {
-    Html::render(&template).map_err(|_| Error::Internal)
 }
 #[derive(Template)]
 #[template(path = "operations.html")]

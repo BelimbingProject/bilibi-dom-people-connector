@@ -1,7 +1,7 @@
 //! Bilimbi Connector.Web.ConnectionsLive: company setup, synchronisation and inbound policy.
 use crate::{
-    ConnectionState, Connector, ConnectorError, Credential, Freshness, Status, SyncOptions,
-    SyncSummary, WebhookSettingsUpdate, WebhookSummary, VIEW,
+    shared::render, ConnectionState, Connector, ConnectorError, Credential, Freshness, Status,
+    SyncOptions, SyncSummary, WebhookSettingsUpdate, WebhookSummary, VIEW,
 };
 use askama::Template;
 use bilibi_agent_api::page::PageContracts;
@@ -9,7 +9,7 @@ use bilibi_database::{Db, Error, Result};
 use bilibi_datetime::{DisplayContext, DisplayPolicy, Format, Precision};
 use bilibi_module_registry::{
     contributions::{Access, Method, PageWrites, Pending, Route, PAGE_WRITES, ROUTES},
-    Catalog, Contribution, Provenance, Services,
+    Contribution, Provenance, Services,
 };
 use bilibi_tenancy::{NamedOrganisation, OrganisationDirectory, Scope};
 use bilibi_ui::{
@@ -64,17 +64,7 @@ inventory::submit! { Contribution::new(PAGE_WRITES, PAGE_ID, Provenance { module
 pub(crate) fn pages_service(
     services: &Services,
 ) -> bilibi_module_registry::Result<Arc<dyn std::any::Any + Send + Sync>> {
-    // Catalog validation has run before service installation. The Operations
-    // slice is independent; only link to it once its route is contributed.
-    let modules = bilibi_module_registry::discover()?;
-    let catalog = Catalog::discover(&modules)?;
-    let operations_available = catalog.entries::<Route>(ROUTES)?.iter().any(|entry| {
-        entry
-            .get::<Route>()
-            .is_ok_and(|route| route.path == "/integrations/people/operations")
-    });
     Ok(Arc::new(PageService(Arc::new(Pages {
-        operations_available,
         connector: services.get(crate::SERVICE)?,
         contracts: services.get(bilibi_agent_api::page::SERVICE)?,
         display: services.get("base/datetime.display")?,
@@ -83,7 +73,6 @@ pub(crate) fn pages_service(
 }
 #[derive(Clone)]
 struct Pages {
-    operations_available: bool,
     connector: Arc<Connector>,
     contracts: Arc<PageContracts>,
     display: Arc<DisplayPolicy>,
@@ -637,9 +626,6 @@ fn sentence(error: &ConnectorError) -> String {
         _ => error.to_string(),
     }
 }
-fn render(template: impl Template) -> Result<Html> {
-    Html::render(&template).map_err(|_| Error::Internal)
-}
 impl Page<Scope, Error> for Pages {
     fn title(&self, _: &str) -> Option<&'static str> {
         Some("People connections")
@@ -747,7 +733,6 @@ impl State {
                     if self.can_manage {
                         body.push(&render(ConnectionLinks {
                             company: selected.record.id.get(),
-                            operations_available: self.pages.operations_available,
                         })?);
                         body.push(&self.provider_form(Some(status))?);
                         if self
@@ -1493,7 +1478,6 @@ struct SyncButtons<'a> {
 #[template(path = "connections_links.html")]
 struct ConnectionLinks {
     company: i64,
-    operations_available: bool,
 }
 
 #[derive(Template)]

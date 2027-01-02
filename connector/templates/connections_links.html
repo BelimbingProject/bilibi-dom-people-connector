@@ -1,7 +1,5 @@
 {% import "components.html" as ui %}
 <div class="flex flex-wrap gap-3">
-{% if operations_available %}
 {% call ui::action_link(id="people-connections-operations", icon="manage", title="Health and retention", href="/integrations/people/operations?company_id={}"|format(company)) %}Health and retention{% endcall %}
-{% endif %}
 {% call ui::action_link(id="people-connections-files", icon="", title="File exchange", href="/integrations/people/files?company_id={}"|format(company)) %}File exchange{% endcall %}
 </div>

@@ -1,4 +1,5 @@
 //! KC6 disposable-database proof of Bilimbi Connector.Backup. No product registrations.
+use crate::support::{require, Result};
 use bilibi_authz::grants::Grants;
 use bilibi_database::{Error, MutationBoundary};
 use bilibi_module_registry::{
@@ -14,7 +15,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 static REMAPPED: AtomicBool = AtomicBool::new(false);
 /// Fixture-only company port with deliberately different platform/workforce identities.
 pub struct BackupCompanyPort;
@@ -83,13 +83,6 @@ static ADAPTER: Contribution = Contribution::new(
         port: &BackupDirectory,
     },
 );
-fn require(ok: bool, message: &str) -> Result<()> {
-    if !ok {
-        return Err(format!("FAIL {message}").into());
-    }
-    println!("PASS {message}");
-    Ok(())
-}
 /// Run only against the task's disposable database and private evidence directory.
 pub async fn backup_walkthrough() -> Result<()> {
     let url = std::env::var("DATABASE_URL")?;

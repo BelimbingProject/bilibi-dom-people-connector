@@ -162,9 +162,9 @@ An enabled connection can copy its provider's directory into Connector-owned rec
 For example, synchronise a company with a key minted for that request:
 
 ```rust,ignore
-let run = connector.synchronise(scope, company_id, "directory:request-1", SyncOptions::default()).await?;
-let directory = connector.workforce(scope, company_id).await?;
-let summary = connector.sync_summary(scope, company_id).await?;
+let run = connector.synchronise(db, scope, company_id, "directory:request-1", SyncOptions::default()).await?;
+let directory = connector.workforce(db, scope, company_id).await?;
+let summary = connector.sync_summary(db, scope, company_id).await?;
 ```
 
 Repeating the key returns the recorded `SyncRun`, including a running or unsuccessful outcome. It does not read the adapter again. Use a new key for a new attempt. Keys contain 1–100 ASCII letters, digits, dots, underscores, colons or hyphens, beginning with a letter or digit. `SyncOptions { full: true, ..Default::default() }` requests a complete read. `expected_checkpoint_version` fences recovery requests; zero means no checkpoint.
@@ -190,7 +190,7 @@ Foreign sources, another workforce company, undeclared kinds, malformed records 
 
 A bootstrap or a changes pass whose every page declares `snapshot: true` deactivates missing company and employee records. Positions deactivate only when their complete stream fits in **one page**. An unavailable declared stream stops the whole pass with nothing applied and leaves the checkpoint unchanged. Undeclared organisation with active positions opens the same issue. A successful organisation read resolves it. Empty full reads open `empty_bootstrap`. Deactivation retains records and People history stays with People.
 
-`resolve_issue(scope, company_id, issue_id)` marks an open issue of that company's current connection resolved. The next occurrence reopens it and increments its count. Summary lists at most 50 open issues.
+`resolve_issue(db, scope, company, issue_id)` marks an open issue of that company's current connection resolved. The next occurrence reopens it and increments its count. Summary lists at most 50 open issues.
 
 ### Freshness and policy
 
@@ -202,7 +202,7 @@ A bootstrap or a changes pass whose every page declares `snapshot: true` deactiv
 | `people-connector.sync.max_age_minutes` | 1,440 | 5–43,200 minutes |
 | `people-connector.sync.run_timeout_minutes` | 30 | 1–1,440 minutes |
 
-`put_sync_policy(scope, company_id, SyncPolicyUpdate { .. })` accepts partial updates. Every supplied field is validated before any setting changes. The shared settings editor also exposes these values to connection managers.
+`put_sync_policy(db, scope, company, SyncPolicyUpdate { .. })` accepts partial updates. Every supplied field is validated before any setting changes. The shared settings editor also exposes these values to connection managers.
 
 Every write requires `people-connector.connections.manage`, a writable company and a locked connection when one exists. `request_port` checks a provider declaration and enabled connection but always refuses: callers cannot obtain an adapter or activate writes through it. Unsupported direction or capability is `Unsupported`; a disabled or different provider is `Disconnected`; an enabled declared port is `AdapterUnavailable`. Only `synchronise` invokes an adapter.
 
@@ -238,11 +238,11 @@ Receipts in `people_connector_file_exchanges` record both company axes, connecti
 
 Every artifact creation and read rechecks company reach, the receipt's original connection, enabled native provider and current mapping. Connection removal preserves receipts with an empty connection reference. Recreating or remapping the connection cannot reopen earlier files. Managers may remove expired bytes after disconnecting. This action uses a confirmation and Base's bounded retention batch; receipt history remains. Downloads use the authenticated `DOWNLOADS` route `/integrations/people/files/{company_id}/{id}`, reauthorize each read and return an attachment with private/no-store and nosniff headers. Audit captures receipt IDs, artifact IDs, counts and fixed outcomes, never document content or filenames.
 
-Run the disposable-database file walkthrough with `DATABASE_URL=… BILIBI_FILES_PROOF_ROOT=/absolute/private/directory cargo run -p bilibi-people-connector-walkthrough --example files`. Its fixture company port proves separate company axes even while the native directory port is not yet available. The separate `files-server` example serves the real Files page in the connector-only composition using that fixture port and a fixture-only directory descriptor. Do not run that example with People mounted; the product registers neither fixture.
+Run the disposable-database file walkthrough with `DATABASE_URL=… BILIBI_FILES_PROOF_ROOT=/absolute/private/directory cargo run -p bilibi-people-connector-walkthrough --example files`. Its fixture company port proves separate company axes without a mounted People. The separate `files-server` example serves the real Files page in the connector-only composition using that fixture port and a fixture-only directory descriptor. Do not run that example with People mounted; the product registers neither fixture.
 
 ## Backup and recovery
 
-Connection managers can save a private snapshot at `/integrations/people/backups`, review its changes, then restore it after confirmation. Call `connector.backups()` for the same workflow through `Backup::{summary, configure, create, preview, restore, recover, purge_expired, retry_purge}`. Each call takes the sealed scope and an explicit platform company ID.
+Connection managers can save a private snapshot at `/integrations/people/backups`, review its changes, then restore it after confirmation. Call `connector.backups()` for the same workflow through `Backup::{summary, configure, create, preview, restore, recover, purge_expired, retry_purge}`. Each call takes the database, the sealed scope and an explicit platform company ID.
 
 A backup includes the native provider contract, both company axes, enabled state, non-secret sync/file/webhook settings, checkpoint, and all Connector directory records, including inactive records and position assignments. It excludes People business data, credentials, webhook signing secrets, sync outcomes, reconciliation history, audit history, and replay guards. `create` saves JSON through Base Artifacts and records its SHA-256. Failed publication leaves a failed receipt. Set private artifact storage in Operator Settings first.
 

@@ -15,12 +15,13 @@ use bilibi_database_pool::pool;
 use bilibi_module_registry::{Catalog, Services};
 use bilibi_people_connector_connector::{ConnectionState, Connector, MANAGE, SERVICE, VIEW};
 use bilibi_tenancy::{Authentication, ProofFuture, Scope};
-use bilibi_ui::page::{LiveBody, LiveInput, LiveRequest, LiveState, PageRequest, PageService};
+use bilibi_ui::page::{LiveState, PageRequest, PageService};
 use bilibi_user::UserService;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
 use tokio_postgres::Transaction;
 
+use crate::support::{event, sync_key};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const CONNECTIONS_PAGE: &str = "people_connector/connector.connections_pages";
@@ -85,34 +86,6 @@ async fn mount(
         })
         .await?
         .ok_or("live page missing")?)
-}
-
-async fn event(
-    db: &mut bilibi_database::Db,
-    page: &mut dyn LiveState<Scope, Error>,
-    scope: &Scope,
-    credential: &str,
-    payload: Value,
-) -> Result<LiveBody> {
-    let mut flat = serde_json::Map::new();
-    for (key, value) in payload.as_object().ok_or("event object missing")? {
-        if let Some(fields) = value.as_object() {
-            for (field, value) in fields {
-                flat.insert(format!("{key}[{field}]"), value.clone());
-            }
-        } else {
-            flat.insert(key.clone(), value.clone());
-        }
-    }
-    let payload = Value::Object(flat);
-    Ok(page
-        .update(LiveRequest {
-            db,
-            scope,
-            credential,
-            input: LiveInput::Event(&payload),
-        })
-        .await?)
 }
 
 async fn agent_grant<'a>(
@@ -198,21 +171,6 @@ async fn audit_count(db: &bilibi_database::Db, event: &str) -> Result<i64> {
         .await?
         .get(0);
     Ok(count)
-}
-
-fn sync_key(html: &str) -> Result<String> {
-    let part = html
-        .split("id=\"people-connections-synchronise\"")
-        .nth(1)
-        .ok_or("sync button missing")?;
-    let key = part
-        .split("value=\"")
-        .nth(1)
-        .ok_or("page key missing")?
-        .split('"')
-        .next()
-        .ok_or("page key missing")?;
-    Ok(key.into())
 }
 
 fn agent_refused(error: &bilibi_agent_api::Error, key: &str) -> bool {
