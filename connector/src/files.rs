@@ -1,7 +1,7 @@
 //! Bilimbi Connector.FileExchange: private review documents, never a directory write transport.
 use crate::{
     authorize, connections, file_format, file_store as store, people, require_mapping,
-    require_writable, ConnectionState, Connector, ConnectorError, Result, Status,
+    require_writable, shared::digest, ConnectionState, Connector, ConnectorError, Result, Status,
     NATIVE_PROVIDER_ID,
 };
 use bilibi_artifacts::{Operation, Owner, Reference};
@@ -12,7 +12,6 @@ use bilibi_tenancy::{OrganisationDirectory, ProofFuture, Scope};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio_postgres::GenericClient;
 
@@ -272,10 +271,7 @@ impl Connector {
         count: usize,
     ) -> Result<FileExchange> {
         let company = status.platform_company_id;
-        let digest: String = Sha256::digest(bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let hash = digest(bytes);
         let client = db.get_mut().await.map_err(Error::from)?;
         let mut tx = self
             .begin(client, scope, "people-connector.files.reserve")
@@ -295,7 +291,7 @@ impl Connector {
         if count > policy.max_records as usize {
             return Err(ConnectorError::TooManyRecords);
         }
-        let rows = store::matching(tx.sql(), scope.tenant(), c.id, direction, &digest).await?;
+        let rows = store::matching(tx.sql(), scope.tenant(), c.id, direction, &hash).await?;
         let mut retry = None;
         for before in rows {
             if stale(&before, policy.stale_minutes) {
@@ -329,7 +325,7 @@ impl Connector {
                 retry = Some(before);
             }
         }
-        let mut values=retry.clone().unwrap_or_else(||json!({"id":uuid::Uuid::new_v4().to_string(),"tenant_id":scope.tenant(),"platform_company_id":company,"connection_id":c.id,"workforce_source_id":status.workforce_source_id,"workforce_company_id":status.workforce_company_id,"direction":direction,"sha256":digest,"record_count":count}));
+        let mut values=retry.clone().unwrap_or_else(||json!({"id":uuid::Uuid::new_v4().to_string(),"tenant_id":scope.tenant(),"platform_company_id":company,"connection_id":c.id,"workforce_source_id":status.workforce_source_id,"workforce_company_id":status.workforce_company_id,"direction":direction,"sha256":hash,"record_count":count}));
         values["state"] = json!("pending");
         let pending = store::save(&mut tx, retry, values).await?;
         tx.commit().await?;

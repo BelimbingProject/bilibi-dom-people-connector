@@ -1,15 +1,15 @@
 //! KC2 disposable-database walkthrough of the real ConnectionsLive page service.
+use crate::support::{event, require, sync_key, Result};
 use bilibi_authz::grants::Grants;
 use bilibi_database::Error;
 use bilibi_module_registry::Services;
 use bilibi_people_connector_connector::{ConnectionState, Connector, MANAGE, SERVICE, VIEW};
 use bilibi_ports::{PortClient, PortFuture, PortProvider};
 use bilibi_tenancy::{Authentication, Scope};
-use bilibi_ui::page::{LiveBody, LiveInput, LiveRequest, LiveState, PageRequest, PageService};
+use bilibi_ui::page::{LiveInput, LiveRequest, PageRequest, PageService};
 use bilibi_user::UserService;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// Fixture-only People directory port, contributed by the connection examples
 /// and read through the real native adapter. The nameless employee is a
 /// malformed fact: it creates an issue beside the accepted records.
@@ -56,54 +56,6 @@ impl PortProvider for ConnectionsDirectory {
             Ok(page)
         })
     }
-}
-fn require(ok: bool, message: &str) -> Result<()> {
-    if !ok {
-        return Err(format!("FAIL {message}").into());
-    }
-    println!("PASS {message}");
-    Ok(())
-}
-async fn event(
-    db: &mut bilibi_database::Db,
-    page: &mut dyn LiveState<Scope, Error>,
-    scope: &Scope,
-    credential: &str,
-    payload: Value,
-) -> Result<LiveBody> {
-    let mut flat = serde_json::Map::new();
-    for (key, value) in payload.as_object().ok_or("event object missing")? {
-        if let Some(fields) = value.as_object() {
-            for (field, value) in fields {
-                flat.insert(format!("{key}[{field}]"), value.clone());
-            }
-        } else {
-            flat.insert(key.clone(), value.clone());
-        }
-    }
-    let payload = Value::Object(flat);
-    Ok(page
-        .update(LiveRequest {
-            db,
-            scope,
-            credential,
-            input: LiveInput::Event(&payload),
-        })
-        .await?)
-}
-fn sync_key(html: &str) -> Result<String> {
-    let part = html
-        .split("id=\"people-connections-synchronise\"")
-        .nth(1)
-        .ok_or("sync button missing")?;
-    let key = part
-        .split("value=\"")
-        .nth(1)
-        .ok_or("page key missing")?
-        .split('"')
-        .next()
-        .ok_or("page key missing")?;
-    Ok(key.into())
 }
 async fn notice(db: &mut bilibi_database::Db, services: &Services, secret: &str) -> Result<()> {
     use bilibi_base::integration::webhooks::{Delivery, WebhookService};

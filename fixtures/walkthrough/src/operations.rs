@@ -1,4 +1,5 @@
 //! KC5 running-system proof. Use a fresh disposable database; no product seeds or unit tests.
+use crate::support::{require, Result};
 use bilibi_authz::grants::Grants;
 use bilibi_database::MutationBoundary;
 use bilibi_module_registry::{
@@ -9,14 +10,6 @@ use bilibi_ports::{Port, Ports, PORTS, RECORD_FACTS, TAX_CODES, WRITE_PORTS};
 use bilibi_tenancy::Authentication;
 use serde_json::{json, Value};
 use std::sync::Arc;
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-fn require(ok: bool, message: &str) -> Result<()> {
-    if !ok {
-        return Err(format!("FAIL {message}").into());
-    }
-    println!("PASS {message}");
-    Ok(())
-}
 /// Exercises the actual facade, Settings, Audit and Artifacts on a disposable database.
 pub async fn operations_walkthrough() -> Result<()> {
     let pool = bilibi_database_pool::pool(&std::env::var("DATABASE_URL")?)?;

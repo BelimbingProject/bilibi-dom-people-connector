@@ -1,5 +1,6 @@
 //! Bilimbi Connector.Sync: reserve a pass, read outside a transaction, then apply atomically.
 use crate::{
+    shared::{digest, key_valid},
     sync_store::{self as store, Table},
     *,
 };
@@ -8,7 +9,6 @@ use bilibi_database::MutationTransaction;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use tokio_postgres::GenericClient;
 
@@ -53,13 +53,6 @@ async fn checkpoint(
 }
 fn version(c: &Option<Checkpoint>) -> i64 {
     c.as_ref().map_or(0, |c| c.version)
-}
-fn key_valid(key: &str) -> bool {
-    (1..=100).contains(&key.len())
-        && key.as_bytes()[0].is_ascii_alphanumeric()
-        && key
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
 }
 // Bilimbi stores observations as UTC microseconds. Truncate before comparing,
 // so PostgreSQL rounding cannot change which observation wins.
@@ -765,12 +758,6 @@ async fn close(
         after["checkpoint_version"] = json!(version);
     }
     store::decode(store::save(tx, Table::Run, Some(raw), after).await?)
-}
-fn digest(bytes: impl AsRef<[u8]>) -> String {
-    Sha256::digest(bytes.as_ref())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 type Identity = (RecordKind, String, String);
 fn identity(raw: &Value) -> Option<Identity> {

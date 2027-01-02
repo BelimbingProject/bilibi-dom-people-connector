@@ -24,7 +24,7 @@ Each record has its own audited transaction. The purge checks authorization, com
 
 ## Facade calls
 
-Call `Connector::run_doctor(scope, platform_company_id)`, `retention_policy`, `put_retention_policy` (partial JSON field map), or `purge`. Each requires `people-connector.connections.manage` and company reach. Policy updates reject unknown fields, non-integers and values outside the ranges above before writing anything. The page rechecks access on every write event, including opening the purge confirmation; the facade checks inside its mutation transaction again.
+Call `Connector::run_doctor(db, scope, company)`, `retention_policy(db, scope, company)`, `put_retention_policy(db, scope, company, changes)` (partial JSON field map), or `purge(db, scope, company)`. Each requires `people-connector.connections.manage` and company reach. Policy updates reject unknown fields, non-integers and values outside the ranges above before writing anything. The page rechecks access on every write event, including opening the purge confirmation; the facade checks inside its mutation transaction again.
 
 The Operations page and retention remain available when People is absent. The doctor reports unavailable company identity, while cleanup operates on the connector's existing company-owned history.
 

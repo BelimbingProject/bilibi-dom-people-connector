@@ -1,5 +1,5 @@
 //! `DATABASE_URL=… cargo run -p bilibi-people-connector-walkthrough`: the
-//! People connector walkthrough fixture for slice proofs. Against a freshly
+//! People connector walkthrough fixture for the connector proofs. Against a freshly
 //! created disposable database it migrates the composed app, installs the
 //! Platform walkthrough fixture (its tenants, accounts, Persons, affiliations
 //! and companies), grants `manager@example.test` both connector capabilities
@@ -18,8 +18,7 @@
 //! workforce company, and a company of another tenant.
 //!
 //! A `bilibi-web run` against the same database then shows Administration ›
-//! System › People connections in the sidebar for the manager
-//! (the page itself lands with port plan row KC2).
+//! System › People connections in the sidebar for the manager.
 //!
 //! Never a product dependency, and never run against a real install: the
 //! Platform fixture refuses a database that already holds other accounts.
@@ -250,7 +249,7 @@ pub async fn run(url: &str) -> Result<()> {
     }
     let served: Vec<&str> = connector.adapters().provider_ids().collect();
     if served.is_empty() {
-        println!("adapters serving providers: none (the native adapter lands with KA1)");
+        println!("adapters serving providers: none");
     } else {
         println!("adapters serving providers: {}", served.join(", "));
     }
@@ -375,6 +374,8 @@ pub async fn run(url: &str) -> Result<()> {
     .await;
     Ok(())
 }
+
+mod support;
 
 // KC4: file exchange proofs and the fixture-only directory port for browser interaction.
 mod files;

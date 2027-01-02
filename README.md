@@ -13,11 +13,11 @@ does not build on its own.
 | --- | --- | --- | --- |
 | [`connector/`](connector/README.md) | `people_connector/connector` | `bilibi-people-connector-connector` | the provider-neutral contracts (`Capability`, `Provider`, `Registry`, `Providers::installed`: the native `people.native` provider only), each company's connection with both company axes (`people_connector_connections`), the encrypted provider credential (`people-connector.connection.credential`, stored or cleared, never shown), the `people-connector` Authz domain with `connections.view` and `connections.manage`, the menu leaf Administration › System › People connections, and the read-port seam (`ReadPort`, `PortAuthorization`, `PortRequest`, `Page`) with the `Adapters` catalog adapter modules contribute to |
 
-The second Bilimbi module, `people_connector/native_people_adapter`, lands
-beside it in a later slice of the port: it contributes the adapter that
-serves `people.native` from the People directory port. The sync engine,
-inbound notifications, file exchange, operations and backups follow in the
-connector module (port plan rows KC1 to KC6), each with its page.
+The second Bilimbi module, `people_connector/native_people_adapter`, sits
+beside it and contributes the adapter that serves `people.native` from the
+People directory port. The connector module also owns the sync engine,
+inbound notifications, file exchange, operations and backups, each with its
+page.
 
 ## People is reached through a port
 
@@ -84,7 +84,8 @@ The settings key is an ephemeral key for the encrypted credential setting;
 never reuse a production key. Sign in at <http://localhost:3000> as
 `manager@example.test` (password `bilibi-dev`): the sidebar shows
 Administration › System › People connections. The page
-behind the leaf lands with the connections page slice (KC2).
+behind the leaf is described in
+[the connector contract](connector/README.md#people-connections-page).
 
 ## Checks
 

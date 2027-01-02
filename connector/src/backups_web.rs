@@ -1,5 +1,5 @@
 //! Bilimbi Connector.Web.BackupsLive. Preview and confirmation remain on the server.
-use crate::{BackupPreview, BackupSummary, Connector, ConnectorError, MANAGE};
+use crate::{shared::render, BackupPreview, BackupSummary, Connector, ConnectorError, MANAGE};
 use askama::Template;
 use bilibi_agent_api::page::PageContracts;
 use bilibi_database::{Db, Error, Result};
@@ -761,9 +761,6 @@ fn message_for(error: &ConnectorError) -> String {
     }
 }
 
-fn render(template: impl Template) -> Result<Html> {
-    Html::render(&template).map_err(|_| Error::Internal)
-}
 fn button(id: &str, event: &str, label: &str, working: &str, value: Option<&str>) -> Result<Html> {
     render(Button {
         id,

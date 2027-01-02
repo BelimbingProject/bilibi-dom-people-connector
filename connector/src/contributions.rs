@@ -1,10 +1,8 @@
 //! What the Connector adds to the shared catalogs (Bilimbi
 //! `Connector.Contributions`): the module descriptor with its migration and
-//! facade service, the `people-connector` Authz domain with its two
-//! capabilities, the menu leaf under Administration › System,
+//! facade service, the `people-connector` Authz domain with its two page
+//! capabilities and the webhook ingest capability, the menu leaf under Administration › System,
 //! and the encrypted company setting that holds a provider credential.
-//! Routes, the page writes and the other eighteen settings land with their
-//! slices (port plan rows KC1 to KC6).
 use crate::contracts::Providers;
 use crate::{Connector, MODULE, SERVICE};
 use bilibi_authz::{
@@ -21,7 +19,7 @@ use std::sync::Arc;
 pub const VIEW: &str = "people-connector.connections.view";
 /// Every connection write: provider choice, credential, enable, remove.
 pub const MANAGE: &str = "people-connector.connections.manage";
-/// Every Connector capability.
+/// The capabilities the connections pages check.
 pub const CAPABILITIES: [&str; 2] = [VIEW, MANAGE];
 
 /// The encrypted company-scoped setting that holds a provider credential.
@@ -30,7 +28,7 @@ pub const CAPABILITIES: [&str; 2] = [VIEW, MANAGE];
 /// is stored.
 pub const CREDENTIAL_KEY: &str = "people-connector.connection.credential";
 
-/// The connections page every slice of the connector hangs on (route in KC2).
+/// The connections page, linked from the connector's other pages.
 pub const CONNECTIONS_PATH: &str = "/integrations/people/connections";
 
 macro_rules! provenance {

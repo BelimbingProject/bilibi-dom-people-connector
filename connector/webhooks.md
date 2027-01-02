@@ -45,9 +45,9 @@ These values belong to one connection and its platform company. Changing them re
 
 `verify` receives the hostname's resolved tenant and requires it to be the signed tenant, checked before any credential lookup. The host refuses a delivery with no resolved tenant before calling `verify`. It then requires an active tenant, a live writable company in that tenant, an enabled native connection, enabled intake and a timestamp within the configured clock allowance. Handling rechecks the sealed scope against that tenant and rechecks the signature under the tenant, company and connection row locks. Provider or mapping changes clear all three policy fields. Removing a connection clears its policy and receipt history.
 
-`Connector::put_webhook_settings(scope, platform_company_id, WebhookSettingsUpdate)` saves policy for the connections page. Its `enabled`, `secret` and `max_skew_seconds` fields are optional; omitted values stay unchanged. An empty secret clears it. The facade checks the manager's authority again under the company lock and checks the stored Workforce mapping through the directory port before saving.
+`Connector::put_webhook_settings(db, scope, platform_company_id, WebhookSettingsUpdate)` saves policy for the connections page. Its `enabled`, `secret` and `max_skew_seconds` fields are optional; omitted values stay unchanged. An empty secret clears it. The facade checks the manager's authority again under the company lock and checks the stored Workforce mapping through the directory port before saving.
 
-`Connector::webhook_summary(scope, platform_company_id)` returns `WebhookSummary`: `enabled`, `secret_stored`, `max_skew_seconds` and `last_received_at`. It follows `status`'s Workforce read policy. A disconnected company has disabled intake, no secret and no receipt. The summary never decrypts a secret.
+`Connector::webhook_summary(db, scope, platform_company_id)` returns `WebhookSummary`: `enabled`, `secret_stored`, `max_skew_seconds` and `last_received_at`. It follows `status`'s Workforce read policy. A disconnected company has disabled intake, no secret and no receipt. The summary never decrypts a secret.
 
 ## Replay and audit
 
